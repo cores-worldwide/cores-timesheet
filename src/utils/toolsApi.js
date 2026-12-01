@@ -1,0 +1,111 @@
+import { supabase } from '../supabaseClient'
+import { getAdminName } from '../components/PasswordGate'
+import { todayIso } from './tools'
+
+// Database + photo storage for the Tools tab. Tools, their photos and their
+// history live in "Cores".tools / tool_photos / tool_history; photos are in
+// the private tool-photos bucket and open through hour-long signed links.
+// Nothing is ever deleted from here (see the migration).
+
+const db = () => supabase.schema('Cores')
+const BUCKET = 'tool-photos'
+const DISPLAY_MAX = 1600
+
+export async function loadTools() {
+  const [t, p, h] = await Promise.all([
+    db().from('tools').select('*').is('deleted_at', null),
+    db().from('tool_photos').select('id, tool_id, slot, storage_path, display_path, file_name, created_at').is('replaced_at', null).order('created_at'),
+    db().from('tool_history').select('*').order('event_date', { ascending: false }).order('created_at', { ascending: false }),
+  ])
+  for (const r of [t, p, h]) if (r.error) throw new Error(r.error.message)
+  const photos = p.data || []
+  // One signed link per photo, for the smaller display copy when there is one.
+  const paths = [...new Set(photos.map((x) => x.display_path || x.storage_path))]
+  const urls = {}
+  if (paths.length) {
+    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrls(paths, 3600)
+    if (error) throw new Error(error.message)
+    for (const d of data || []) if (d.signedUrl) urls[d.path] = d.signedUrl
+  }
+  const byTool = {}
+  for (const x of photos) (byTool[x.tool_id] ||= []).push({ ...x, url: urls[x.display_path || x.storage_path] || '' })
+  const hist = {}
+  for (const x of h.data || []) (hist[x.tool_id] ||= []).push(x)
+  return (t.data || []).map((tool) => ({ ...tool, photos: byTool[tool.id] || [], history: hist[tool.id] || [] }))
+}
+
+export async function createTool(fields, historyLine) {
+  const name = getAdminName()
+  const { data, error } = await db().from('tools').insert({ ...fields, created_by_name: name, updated_by_name: name }).select('*').single()
+  if (error) throw new Error(error.message)
+  if (historyLine) await addHistory(data.id, historyLine)
+  return data
+}
+
+export async function updateTool(id, fields, historyLine) {
+  const { error } = await db().from('tools').update({ ...fields, updated_by_name: getAdminName() }).eq('id', id)
+  if (error) throw new Error(error.message)
+  if (historyLine) await addHistory(id, historyLine)
+}
+
+export async function addHistory(toolId, { date, what, done_by = null }) {
+  const { error } = await db().from('tool_history').insert({ tool_id: toolId, event_date: date, what, done_by, entered_by_name: getAdminName() })
+  if (error) throw new Error(error.message)
+}
+
+// Smaller JPEG for the screen. The original is uploaded untouched beside it.
+async function displayCopy(file) {
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' })
+    const scale = Math.min(1, DISPLAY_MAX / Math.max(bmp.width, bmp.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(bmp.width * scale)
+    canvas.height = Math.round(bmp.height * scale)
+    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height)
+    return await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.85))
+  } catch {
+    return null // e.g. HEIC the browser can't read: keep the original only
+  }
+}
+
+const extOf = (f) => (/\.([a-z0-9]{2,5})$/i.exec(f.name || '')?.[1] || 'jpg').toLowerCase()
+
+// Adds a photo to a slot. For closed/open/sticker/cert the slot's current
+// photo is marked replaced (kept, not deleted); 'extra' photos just add up.
+export async function addPhoto(tool, slot, file, label) {
+  const key = crypto.randomUUID()
+  const base = `${tool.id}/${key}`
+  const origPath = `${base}-original.${extOf(file)}`
+  const type = file.type || 'image/jpeg'
+  const up = await supabase.storage.from(BUCKET).upload(origPath, file, { contentType: type, upsert: false })
+  if (up.error) throw new Error(up.error.message)
+  let displayPath = null
+  const small = await displayCopy(file)
+  if (small) {
+    displayPath = `${base}-display.jpg`
+    const up2 = await supabase.storage.from(BUCKET).upload(displayPath, small, { contentType: 'image/jpeg', upsert: false })
+    if (up2.error) displayPath = null
+  }
+  const name = getAdminName()
+  if (slot !== 'extra') {
+    const old = (tool.photos || []).filter((p) => p.slot === slot).map((p) => p.id)
+    if (old.length) {
+      const { error } = await db().from('tool_photos').update({ replaced_at: new Date().toISOString(), replaced_by_name: name }).in('id', old)
+      if (error) throw new Error(error.message)
+    }
+  }
+  const { error } = await db().from('tool_photos').insert({
+    tool_id: tool.id, slot, storage_path: origPath, display_path: displayPath,
+    file_name: file.name || null, content_type: type, size_bytes: file.size ?? null, added_by_name: name,
+  })
+  if (error) throw new Error(error.message)
+  const had = slot !== 'extra' && (tool.photos || []).some((p) => p.slot === slot)
+  await addHistory(tool.id, { date: todayIso(), what: (had ? 'Replaced photo: ' : 'Added photo: ') + label.toLowerCase() })
+}
+
+// Full-size original, for "Open original" in the photo viewer.
+export async function originalUrl(photo) {
+  const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(photo.storage_path, 3600)
+  if (error) throw new Error(error.message)
+  return data.signedUrl
+}
