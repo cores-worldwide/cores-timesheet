@@ -9,6 +9,7 @@ import MultiSelectDropdown from './MultiSelectDropdown'
 import PersonPicker from './PersonPicker'
 import { getAdminName } from './PasswordGate'
 import MediaThumb from './MediaThumb'
+import { addTechPhotos } from '../utils/media'
 import PhotoLightbox from './PhotoLightbox'
 import { fetchAll } from '../utils/fetchAll'
 import { useAutoRefresh } from '../utils/useAutoRefresh'
@@ -135,6 +136,9 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   // Edit modal
   const [editModal, setEditModal]   = useState(null)
   const [editFields, setEditFields] = useState({})
+  const [editPhotoJob, setEditPhotoJob]       = useState('')   // job id the next added photos go under
+  const [editPhotoStatus, setEditPhotoStatus] = useState('')   // '' or 'Uploading 2 of 3…'
+  const [editPhotoError, setEditPhotoError]   = useState('')
 
   // silent=true skips the "Loading…" banner — used by the background poll so a
   // refresh that finds nothing new doesn't flash text at the top of the list
@@ -587,8 +591,44 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   }
 
   // ── Edit modal ────────────────────────────────────────────────────────────
+  // Office adding photos that came in another way (e.g. Greg emailed them to
+  // Tracy). Saved straight away as gear_photos rows under the submission's
+  // employee + date and the picked job — the same match the 📷 column, Gear
+  // Photos and job reports use — marked from_phone 'office-upload'. Save and
+  // Cancel don't touch them. No job picked → pending_context, so it lands in
+  // Gear Photos' "needs ship/job" queue rather than getting lost.
+  async function uploadEditPhotos(files) {
+    const sub = editModal
+    if (!sub.employee_id || !sub.work_date) { setEditPhotoError('Save an employee and date on this submission first.'); return }
+    const job = jobs.find(j => j.id === editPhotoJob) || null
+    setEditPhotoError(''); setEditPhotoStatus('Uploading…')
+    const { error } = await addTechPhotos(supabase, {
+      employeeId: sub.employee_id, ymd: sub.work_date, job, files, fromPhone: 'office-upload',
+      onProgress: (n, total) => setEditPhotoStatus(total > 1 ? `Uploading ${n} of ${total}…` : 'Uploading…'),
+    })
+    const { data } = await fetchAll(() => supabase.schema('Cores').from('gear_photos').select('id, job_id, storage_path, thumb_path, employee_id, work_date, created_at').not('job_id', 'is', null))
+    if (data) setGearPhotos(data)
+    if (error) setEditPhotoError(error.message)
+    else if (!job) setEditPhotoError('Saved with no job — find it in Gear Photos under "needs ship/job".')
+    setEditPhotoStatus('')
+  }
+
+  // Jobs on this submission as saved (not unsaved edits in the form) that
+  // match a real job — the ones office-added photos can go under.
+  const savedSubJobs = (sub) => {
+    const ids = new Set()
+    for (const e of sub?.entries || []) {
+      const j = jobs.find(x => x.job_number === (e.job_number || '').trim())
+      if (j) ids.add(j.id)
+    }
+    return jobs.filter(j => ids.has(j.id))
+  }
+
   function openEdit(sub) {
     setEditModal(sub)
+    const subJobs = savedSubJobs(sub)
+    setEditPhotoJob(subJobs.length === 1 ? subJobs[0].id : '')
+    setEditPhotoStatus(''); setEditPhotoError('')
     setEditFields({
       employee_id:       sub.employee_id || '',
       work_date:         sub.work_date || '',
@@ -1627,6 +1667,50 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
               onClick={addSupplyRow}
               style={{ marginTop: '0.35rem', padding: '0.25rem 0.7rem', background: '#f5f5f5', border: '1px solid #ccc', borderRadius: 4, cursor: 'pointer', fontSize: '0.8rem' }}
             >+ Add supply</button>
+
+            {(() => {
+              const subJobs = savedSubJobs(editModal)
+              const dayPhotos = editModal.employee_id && editModal.work_date
+                ? subJobs.flatMap(j => entryPhotos(j.id, editModal.employee_id, editModal.work_date).map(p => ({ ...p, _job: j.job_number })))
+                    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+                : []
+              return (
+                <div style={{ marginTop: '1rem' }}>
+                  <label style={lbl}>Photos {dayPhotos.length > 0 && <span style={{ fontWeight: 400, color: '#888' }}>({dayPhotos.length})</span>}</label>
+                  {dayPhotos.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.5rem' }}>
+                      {dayPhotos.map(p => (
+                        <div key={p.id} title={`Job ${p._job} — click to open`} onClick={() => setPhotoLightbox(p)}
+                          style={{ width: 64, height: 64, borderRadius: 4, overflow: 'hidden', border: '1px solid #ddd', cursor: 'pointer', background: '#f4f4f4' }}>
+                          <MediaThumb src={gearPhotoUrl(p.thumb_path || p.storage_path)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                    {subJobs.length > 1 && (
+                      <select value={editPhotoJob} onChange={e => setEditPhotoJob(e.target.value)} disabled={!!editPhotoStatus}
+                        style={{ ...inp, width: 'auto', marginBottom: 0 }}>
+                        <option value="">— pick job —</option>
+                        {subJobs.map(j => <option key={j.id} value={j.id}>Job {j.job_number}</option>)}
+                      </select>
+                    )}
+                    <label style={{ display: 'inline-block', position: 'relative', overflow: 'hidden', padding: '0.35rem 0.8rem', background: '#f5f5f5', border: '1px solid #ccc', borderRadius: 4, fontSize: '0.85rem',
+                      cursor: editPhotoStatus || (subJobs.length > 1 && !editPhotoJob) ? 'default' : 'pointer', opacity: editPhotoStatus || (subJobs.length > 1 && !editPhotoJob) ? 0.6 : 1 }}>
+                      {editPhotoStatus || '+ Add photos'}
+                      <input type="file" accept="image/*,video/*" multiple disabled={!!editPhotoStatus || (subJobs.length > 1 && !editPhotoJob)}
+                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0, cursor: 'inherit' }}
+                        onChange={ev => { const fs = [...(ev.target.files || [])]; ev.target.value = ''; if (fs.length) uploadEditPhotos(fs) }} />
+                    </label>
+                  </div>
+                  <div style={{ fontSize: '0.78rem', color: '#888', marginTop: '0.3rem' }}>
+                    For photos sent another way (e.g. emailed). They save straight away under {employeeName(editModal.employee_id) || 'this employee'}, {editModal.work_date}
+                    {subJobs.length === 1 ? `, job ${subJobs[0].job_number}` : subJobs.length === 0 ? ' (no job yet — they\'ll wait in Gear Photos for one)' : ''} — Save/Cancel don't affect them.
+                  </div>
+                  {editPhotoError && <div style={{ fontSize: '0.85rem', color: '#c0392b', marginTop: '0.3rem' }}>{editPhotoError}</div>}
+                </div>
+              )
+            })()}
 
             <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem' }}>
               <button onClick={saveEdit} style={{ padding: '0.4rem 1.2rem', background: '#0066cc', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer' }}>Save</button>
