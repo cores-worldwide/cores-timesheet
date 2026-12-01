@@ -78,14 +78,16 @@ export async function uploadGearPhoto(bucket, path, file) {
 // convention the SMS/MMS path uses (see sms-timesheet index.ts): a job sets
 // job_id/ship_or_job and clears pending_context; no job marks it pending so
 // it shows up in Gear Photos' "needs ship/job" triage queue for the office.
-// `job` is a jobs row ({ id, job_number }) or null. Returns { error }.
-export async function addTechPhoto(supabase, { employeeId, ymd, job, file }) {
+// `job` is a jobs row ({ id, job_number }) or null. `fromPhone` marks where
+// it came from: 'mobile-app' (the tech) or 'office-upload' (the office adding
+// one sent another way, e.g. emailed, from Edit Entry). Returns { error }.
+export async function addTechPhoto(supabase, { employeeId, ymd, job, file, fromPhone = 'mobile-app' }) {
   const ext = (file.name.split('.').pop() || 'jpg').toLowerCase()
   const path = `${ymd}/${employeeId}/${Date.now()}.${ext}`
   const { error: upErr, thumb_path, sha256 } = await uploadGearPhoto(supabase.storage.from('gear-photos'), path, file)
   if (upErr) return { error: upErr }
   const { error } = await supabase.schema('Cores').from('gear_photos').insert({
-    employee_id: employeeId, work_date: ymd, from_phone: 'mobile-app',
+    employee_id: employeeId, work_date: ymd, from_phone: fromPhone,
     storage_path: path, job_id: job?.id || null, ship_or_job: job?.job_number || null,
     pending_context: !job, file_size_bytes: file.size, thumb_path, sha256,
   })
@@ -114,13 +116,13 @@ function mediaProblem(file) {
 // Files the bucket would refuse are skipped up front with a plain reason;
 // the rest still go up. An upload failure stops there — the ones before it
 // are already saved. Returns { error, saved } with error.message ready to show.
-export async function addTechPhotos(supabase, { employeeId, ymd, job, files, onProgress }) {
+export async function addTechPhotos(supabase, { employeeId, ymd, job, files, onProgress, fromPhone }) {
   const problems = files.map(mediaProblem).filter(Boolean)
   const good = files.filter(f => !mediaProblem(f))
   let saved = 0
   for (let i = 0; i < good.length; i++) {
     onProgress?.(i + 1, good.length)
-    const { error } = await addTechPhoto(supabase, { employeeId, ymd, job, file: good[i] })
+    const { error } = await addTechPhoto(supabase, { employeeId, ymd, job, file: good[i], fromPhone })
     if (error) { problems.push(`Upload stopped on "${good[i].name}" (${error.message}) — check your signal and try that one again`); break }
     saved++
   }
