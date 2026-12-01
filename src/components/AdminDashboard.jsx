@@ -11,6 +11,7 @@ import { ensureStatPay, cleanupStatPay } from '../utils/statPay'
 import { replaceSupplies, submitManualEntry, submitDayOff, fetchDailyOTContext, computeDailyOTSplit, closedJobAmong, closedJobLockMessage } from '../utils/entrySave'
 import MultiSelectDropdown from './MultiSelectDropdown'
 import MediaThumb from './MediaThumb'
+import { addTechPhotos } from '../utils/media'
 import PhotoLightbox from './PhotoLightbox'
 import { computeOTMap } from '../utils/otCalc'
 import { fmtHours } from '../utils/format'
@@ -125,6 +126,8 @@ export default function AdminDashboard() {
   const [editSupplies, setEditSupplies] = useState([])
   const [timesheetJobs, setTimesheetJobs] = useState([])
   const [savingEdit, setSavingEdit] = useState(false)
+  const [editPhotoStatus, setEditPhotoStatus] = useState('')   // '' or 'Uploading 2 of 3…'
+  const [editPhotoError, setEditPhotoError] = useState('')
   const [addingNewJob, setAddingNewJob] = useState(false)
   const [newJobFields, setNewJobFields] = useState({ job_id: '', hours: '', description: '' })
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
@@ -248,6 +251,7 @@ export default function AdminDashboard() {
 
   async function openEdit(e, computedReg, computedOT) {
     setEditEntry(e)
+    setEditPhotoStatus(''); setEditPhotoError('')
     setEditFields({
       employee_id: e.employee_id,
       work_date:   e.work_date,
@@ -994,6 +998,26 @@ export default function AdminDashboard() {
     setManualFields(f => ({ ...f, ...next }))
   }
 
+  // Office adding photos that came in another way (e.g. Greg emailed them to
+  // Tracy). Saved straight away as gear_photos rows under the entry's own
+  // employee/job/date — that's how the 📷 column, Gear Photos and job reports
+  // find them — marked 'office-upload'. Save/Cancel don't touch them. Uses the
+  // entry as saved, not unsaved edits in the form.
+  async function uploadEditPhotos(files) {
+    const e = editEntry
+    const job = jobs.find(j => j.id === e.job_id)
+    if (!job) { setEditPhotoError('This entry has no job — photos need a job to go with.'); return }
+    setEditPhotoError(''); setEditPhotoStatus('Uploading…')
+    const { error } = await addTechPhotos(supabase, {
+      employeeId: e.employee_id, ymd: e.work_date, job, files, fromPhone: 'office-upload',
+      onProgress: (n, total) => setEditPhotoStatus(total > 1 ? `Uploading ${n} of ${total}…` : 'Uploading…'),
+    })
+    const { data } = await fetchAll(() => supabase.schema('Cores').from('gear_photos').select('*'))
+    if (data) setGearPhotos(data)
+    if (error) setEditPhotoError(error.message)
+    setEditPhotoStatus('')
+  }
+
   function openPhotoGroup(title, photos) {
     setPhotoGroup({ title, photos: [...photos].sort((a, b) => b.created_at.localeCompare(a.created_at)) })
   }
@@ -1524,6 +1548,42 @@ export default function AdminDashboard() {
               ))}
               <button onClick={() => setEditSupplies([...editSupplies, { job_id: '', supply_name: '', quantity: 1 }])} style={{ padding: '0.4rem 0.8rem', border: '1px solid #ccc', borderRadius: '4px', background: '#f9f9f9', cursor: 'pointer', fontSize: '0.85rem', marginTop: '0.25rem' }}>+ Add supply</button>
             </div>
+
+            {editEntry.job_id && (() => {
+              const entryPhotos = gearPhotos
+                .filter(p => p.job_id === editEntry.job_id && p.employee_id === editEntry.employee_id && p.work_date === editEntry.work_date)
+                .sort((a, b) => b.created_at.localeCompare(a.created_at))
+              const jobNumber = jobs.find(j => j.id === editEntry.job_id)?.job_number ?? '?'
+              const empName = employees.find(x => x.id === editEntry.employee_id)?.name ?? ''
+              return (
+                <div style={{ marginTop: '1rem' }}>
+                  <div style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: '0.5rem', color: '#555' }}>
+                    Photos {entryPhotos.length > 0 && <span style={{ fontWeight: 400, color: '#888' }}>({entryPhotos.length})</span>}
+                  </div>
+                  {entryPhotos.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.5rem' }}>
+                      {entryPhotos.map(p => (
+                        <div key={p.id} title="Open photos"
+                          onClick={() => openPhotoGroup(`${jobNumber} — ${empName} — ${fmtDate(editEntry.work_date)}`, entryPhotos)}
+                          style={{ width: 64, height: 64, borderRadius: '4px', overflow: 'hidden', border: '1px solid #ddd', cursor: 'pointer', background: '#f4f4f4' }}>
+                          <MediaThumb src={gearPhotoUrl(p.thumb_path || p.storage_path)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <label style={{ display: 'inline-block', position: 'relative', overflow: 'hidden', padding: '0.4rem 0.8rem', border: '1px solid #ccc', borderRadius: '4px', background: '#f9f9f9', cursor: editPhotoStatus ? 'default' : 'pointer', fontSize: '0.85rem', opacity: editPhotoStatus ? 0.6 : 1 }}>
+                    {editPhotoStatus || '+ Add photos'}
+                    <input type="file" accept="image/*,video/*" multiple disabled={!!editPhotoStatus}
+                      style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0, cursor: 'inherit' }}
+                      onChange={ev => { const fs = [...(ev.target.files || [])]; ev.target.value = ''; if (fs.length) uploadEditPhotos(fs) }} />
+                  </label>
+                  <div style={{ fontSize: '0.78rem', color: '#888', marginTop: '0.3rem' }}>
+                    For photos sent another way (e.g. emailed). They save straight away under {empName || 'this employee'}, job {jobNumber}, this date — Save/Cancel don't affect them.
+                  </div>
+                  {editPhotoError && <div style={{ fontSize: '0.85rem', color: '#c0392b', marginTop: '0.3rem' }}>{editPhotoError}</div>}
+                </div>
+              )
+            })()}
 
             {!addingNewJob ? (
               <button onClick={() => setAddingNewJob(true)} style={{ padding: '0.6rem 1rem', border: '1px solid #0066cc', borderRadius: '4px', background: '#f0f5ff', cursor: 'pointer', color: '#0066cc', fontWeight: 600, fontSize: '0.9rem', marginTop: '1rem', width: '100%' }}>+ Add another job to this timesheet</button>

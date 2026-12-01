@@ -145,7 +145,10 @@ function PhotoDetails({ d, supplies }) {
         )}
       </Row>
 
-      <Row label="Sent by">{d.employees?.name || d.from_phone || 'Unknown'}</Row>
+      <Row label="Sent by">
+        {d.employees?.name || d.from_phone || 'Unknown'}
+        {d.from_phone === 'office-upload' && <div style={{ color: '#666' }}>Added by the office (sent another way, e.g. email)</div>}
+      </Row>
 
       <Row label="Work date">{fmtDate(d.work_date)}</Row>
 
