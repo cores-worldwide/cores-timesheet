@@ -2,13 +2,42 @@
  * Cores Schema Test Suite — REAL tests, no theater.
  * Exercises the exact client syntax the app uses: supabase.schema('Cores').from(...)
  *
+ * Runs against the DEV database only (cores-timesheets-dev), using the URL and
+ * anon key in .env.development.local. It refuses the live database: sections
+ * 5-6 insert and delete rows, and tests never run in production (Jim, 2026-10-06).
+ * Refresh dev from production first with the "Refresh dev database from
+ * production" GitHub workflow.
+ *
  * Usage: node scripts/test-cores-schema.mjs
  */
 
+import { readFileSync } from 'node:fs'
 import { createClient } from '@supabase/supabase-js'
 
-const SUPABASE_URL = 'https://wgjuflwbkmgirhqoqfgp.supabase.co'
-const ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndnanVmbHdia21naXJocW9xZmdwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc2MDc0NDUsImV4cCI6MjA5MzE4MzQ0NX0.f-rMGgTZhnlCPhvNTKFU6TzWsVM-d298tfShHte1Nk4'
+const PROD_REF = 'wgjuflwbkmgirhqoqfgp'
+const DEV_REF = 'giwexoouqxioxkjhoxoe'
+
+function readDevEnv() {
+  let text
+  try {
+    text = readFileSync(new URL('../.env.development.local', import.meta.url), 'utf8')
+  } catch {
+    console.error('No .env.development.local: this test only runs against the dev database.')
+    process.exit(1)
+  }
+  return Object.fromEntries(text.split('\n')
+    .map(l => l.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/))
+    .filter(Boolean)
+    .map(m => [m[1], m[2]]))
+}
+
+const env = readDevEnv()
+const SUPABASE_URL = env.VITE_SUPABASE_URL
+const ANON_KEY = env.VITE_SUPABASE_ANON_KEY
+if (!SUPABASE_URL?.includes(DEV_REF) || SUPABASE_URL.includes(PROD_REF)) {
+  console.error(`Refusing to run: ${SUPABASE_URL || 'no URL'} is not the dev database (${DEV_REF}).`)
+  process.exit(1)
+}
 
 const supabase = createClient(SUPABASE_URL, ANON_KEY)
 const cores = supabase.schema('Cores')
@@ -35,11 +64,14 @@ async function test(name, fn) {
 
 function expect(cond, msg) { if (!cond) throw new Error(msg) }
 
-// Expected row counts from the pre-migration sanity check
+// Minimum row counts. Live data grows and shrinks, so these are floors, not
+// snapshots: 1 = the app can't work without rows here, 0 = may legitimately be
+// empty (job_tasks is a parked feature; job_status_logs only gets rows when a
+// job's status changes, and jobs imported already closed have none).
 const EXPECTED_COUNTS = {
-  employees: 24, customers: 18, vessels: 29, jobs: 75, job_tasks: 19,
-  timesheet_entries: 13, payroll_config: 5, stat_holidays: 9,
-  job_status_logs: 6, vessel_contacts: 1, sms_submissions: 7, job_supplies: 2,
+  employees: 1, customers: 1, vessels: 1, jobs: 1, job_tasks: 0,
+  timesheet_entries: 1, payroll_config: 1, stat_holidays: 1,
+  job_status_logs: 0, vessel_contacts: 0, sms_submissions: 1, job_supplies: 0,
 }
 
 async function run() {
@@ -69,7 +101,7 @@ async function run() {
     const { data, error } = await cores.from('jobs')
       .select('*, customers(name), vessels(name)').order('job_number')
     expect(!error, error?.message)
-    expect(data.length >= 75, `expected >= 75 jobs, got ${data.length}`)
+    expect(data.length > 0, 'no jobs returned')
     return `${data.length} jobs, joins resolve`
   })
 

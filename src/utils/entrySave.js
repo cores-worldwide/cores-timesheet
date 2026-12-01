@@ -5,6 +5,7 @@
 // which had this logic three times over.
 import { isStatHoliday } from './statPay'
 import { effectiveDailyThreshold } from './otCalc'
+import { dayOffSubmissionRow, dayOffConflict } from './dayOff'
 
 const cores = (supabase) => supabase.schema('Cores')
 
@@ -83,9 +84,48 @@ export async function replaceSupplies(supabase, employeeId, workDate, supplies) 
   return { error }
 }
 
+// Phones set to 12-hour time leave the native time picker on whichever AM/PM
+// it was already on, so "out 4:00" is saved as 04:00 (or "in 7:00" as 19:00).
+// ~40 such days hit SMS Review between Aug 17 and Oct 5 2026 and every one was
+// hand-fixed. Rule: if the stop time is before the start time, an in time in
+// the afternoon/evening that becomes valid by moving 12h earlier is flipped to
+// AM; otherwise an AM stop time is flipped to PM. A real overnight shift is
+// kept when the job hours fit it better than the PM reading. Mirror of
+// fixShiftAmPm in supabase/functions/sms-timesheet/index.ts — keep in step.
+// Returns { time_in, time_out, changed: null | 'in' | 'out' }.
+export function fixShiftAmPm(timeIn, timeOut, totalHours = 0, lunchMinutes = 0) {
+  const same = { time_in: timeIn, time_out: timeOut, changed: null }
+  if (!timeIn || !timeOut) return same
+  const toMins = (t) => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m }
+  const toHHMM = (mins) => `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`
+  const inM = toMins(timeIn), outM = toMins(timeOut)
+  if (!(outM < inM)) return same
+  if (inM >= 720 && inM - 720 < outM) return { time_in: toHHMM(inM - 720), time_out: timeOut, changed: 'in' }
+  if (outM < 720 && outM + 720 > inM) {
+    const hrs = Number(totalHours) || 0
+    if (hrs > 0) {
+      const work = (span) => span - (Number(lunchMinutes) || 0)
+      const pmGap = Math.abs(work(outM + 720 - inM) - hrs * 60)
+      const overnightGap = Math.abs(work(outM + 1440 - inM) - hrs * 60)
+      if (overnightGap < pmGap) return same
+    }
+    return { time_in: timeIn, time_out: toHHMM(outM + 720), changed: 'out' }
+  }
+  return same
+}
+
+// Plain-English note for the tech when fixShiftAmPm changed something.
+export function amPmFixNote(fix) {
+  if (!fix?.changed) return ''
+  const t = fix.changed === 'in' ? fix.time_in : fix.time_out
+  const [h, m] = t.split(':').map(Number)
+  const nice = `${h % 12 === 0 ? 12 : h % 12}:${String(m).padStart(2, '0')} ${h >= 12 ? 'PM' : 'AM'}`
+  return `Your time ${fix.changed} was set to ${fix.changed === 'in' ? 'PM' : 'AM'}, so it was changed to ${nice}. Check your phone's AM/PM. If you really worked overnight, tell the office.`
+}
+
 // Derives calculated_time_out/delta_minutes for an sms_submissions row from
 // its stated shift times — same math PendingEntryEdit uses, shared here so
-// the mobile self-entry flow (EntryForm.jsx, EmployeeHome.jsx) produces the
+// the mobile self-entry flow (EmployeeHome.jsx) produces the
 // same office-facing delta warning a texted-in day would.
 export function computeSubmissionTiming(timeIn, statedTimeOut, lunchMinutes, totalHours) {
   if (!timeIn || !(totalHours > 0)) return { calculated_time_out: null, delta_minutes: null }
@@ -110,14 +150,63 @@ export const APPROVAL_TIME_TOLERANCE_MINUTES = 15
 const hhmm = (t) => String(t).slice(0, 5)
 const quarterHours = (mins) => Math.round(mins / 15) / 4
 
+// How a texted/picked job number stands against the jobs table: 'open',
+// 'closed', 'unknown' (no such job — usually a typo like 4794 for 4974) or
+// 'blank'. `jobs` must be ALL jobs, closed ones included.
+export function jobNumberState(jobNumber, jobs) {
+  const jn = (jobNumber || '').trim().toUpperCase()
+  if (!jn) return { state: 'blank', job: null }
+  const job = (jobs || []).find(j => j.job_number.toUpperCase() === jn)
+  if (!job) return { state: 'unknown', job: null }
+  return { state: job.status === 'closed' ? 'closed' : 'open', job }
+}
+
+// A closed job's hours are locked (Jim, 2026-10-29: "Once a job is closed,
+// I'd say it's locked down") — changing, moving or deleting them, even for
+// work done while it was open, means reopening the job first. Returns the
+// first closed job among jobIds, or null.
+export function closedJobAmong(jobIds, jobs) {
+  return jobIds.map(id => id && (jobs || []).find(j => j.id === id)).find(j => j?.status === 'closed') || null
+}
+
+export function closedJobLockMessage(job) {
+  return `Job ${job.job_number} is closed, so its hours are locked. Reopen the job (Admin → Jobs) first if they really need to change.`
+}
+
+// Job numbers that would stop a submission linking to an open job. Approving
+// used to save these silently with no job at all, losing the number the tech
+// gave — now the number stays on the submission and approval waits until the
+// office picks the right job (Jim, 2026-10-29: "this job is closed, Niki,
+// what job should it be?"). Supplies with no job number are left alone, as
+// before; a supply naming a closed/unknown job is blocked the same way.
+export function jobNumberBlockers(sub, jobs) {
+  if (!sub || sub.is_day_off || sub.is_stat_grant) return []
+  const blockers = []
+  const seen = new Set()
+  const check = (jobNumber, what, allowBlank) => {
+    const { state, job } = jobNumberState(jobNumber, jobs)
+    const key = `${state}|${(jobNumber || '').trim().toUpperCase()}|${what}`
+    if (state === 'open' || (state === 'blank' && allowBlank) || seen.has(key)) return
+    seen.add(key)
+    const jn = (jobNumber || '').trim()
+    if (state === 'closed') blockers.push(`Job ${jn}${job.description ? ` (${job.description.trim()})` : ''} is CLOSED${what} — what job should it be? Click Edit and change the job number.`)
+    else if (state === 'unknown') blockers.push(`Job ${jn}${what} doesn't exist — probably a typo. Click Edit and change the job number.`)
+    else blockers.push(`A job entry has no job number — click Edit and fill it in.`)
+  }
+  for (const e of sub.entries || []) check(e.job_number, '', false)
+  for (const s of sub.supplies || []) if (s.supply_name?.trim()) check(s.job_number, ` (on the supply "${s.supply_name.trim()}")`, true)
+  return blockers
+}
+
 // Reasons an sms_submissions row must NOT be approved yet — empty array means
 // it's fine. The hours logged to jobs are the record; start/stop are checked
 // against them (never the other way round), so nothing here ever suggests
 // changing job hours to fit the clock. Day-off requests and auto stat-pay
 // grants are exempt: they carry no job hours or shift times by design.
-export function approvalBlockers(sub) {
+// Pass `jobs` (all jobs, closed included) to also check the job numbers.
+export function approvalBlockers(sub, jobs) {
   if (!sub || sub.is_day_off || sub.is_stat_grant) return []
-  const blockers = []
+  const blockers = jobs ? jobNumberBlockers(sub, jobs) : []
   const entries = sub.entries || []
   const totalHours = entries.reduce((s, e) => s + (Number(e.hours) || 0), 0)
 
@@ -177,6 +266,22 @@ export async function logBlockedApproval(supabase, sub, reasons, attemptedBy) {
 // entry for an employee landed live and fully approved with nobody having
 // reviewed it. Used for both a brand-new day (AdminDashboard's Add Entry
 // form) and adding one more job to an existing day.
+// Office-entered day off (with optional per diem) — goes to SMS Review like
+// any other office entry; refused if the person already worked that date or
+// it's already a day off (approved or waiting). Returns { error }.
+export async function submitDayOff(supabase, { employeeId, workDate, perDiem = 0, adminName }) {
+  const { data: approvedEntries, error: e1 } = await cores(supabase).from('timesheet_entries')
+    .select('hours, is_day_off, is_stat_pay').eq('employee_id', employeeId).eq('work_date', workDate)
+  if (e1) return { error: e1 }
+  const { data: pending, error: e2 } = await cores(supabase).from('sms_submissions')
+    .select('id').eq('employee_id', employeeId).eq('work_date', workDate).eq('is_day_off', true)
+    .in('status', ['submitted', 'collecting']).limit(1)
+  if (e2) return { error: e2 }
+  const conflict = dayOffConflict({ approvedEntries: approvedEntries || [], pendingDayOff: (pending || []).length > 0 })
+  if (conflict) return { error: { message: conflict } }
+  return cores(supabase).from('sms_submissions').insert(dayOffSubmissionRow({ employeeId, workDate, perDiem, adminName }))
+}
+
 export async function submitManualEntry(supabase, {
   employeeId, workDate, timeIn, statedTimeOut, lunchMinutes, perDiem = 0,
   entries, supplies = [], adminName,

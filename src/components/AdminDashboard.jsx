@@ -8,15 +8,18 @@ import ConfettiBurst, { CELEBRATION_VARIANTS, pickCelebrationVariant } from './C
 import { getAdminName } from './PasswordGate'
 import { generateDailyTimesheetPDF } from '../utils/timesheetPdf'
 import { ensureStatPay, cleanupStatPay } from '../utils/statPay'
-import { replaceSupplies, submitManualEntry, fetchDailyOTContext, computeDailyOTSplit } from '../utils/entrySave'
+import { replaceSupplies, submitManualEntry, submitDayOff, fetchDailyOTContext, computeDailyOTSplit, closedJobAmong, closedJobLockMessage } from '../utils/entrySave'
 import MultiSelectDropdown from './MultiSelectDropdown'
 import MediaThumb from './MediaThumb'
-import MediaViewer from './MediaViewer'
+import { addTechPhotos } from '../utils/media'
+import PhotoLightbox from './PhotoLightbox'
 import { computeOTMap } from '../utils/otCalc'
 import { fmtHours } from '../utils/format'
 import { generateWeeklyCompilationPDF, fmtShortDate, fmtHeaderDate, dayName, isWeekend } from '../utils/weeklyCompilationPdf'
 import { generateSageSyncPDF } from '../utils/sageSyncPdf'
 import { generateSageSyncIMP } from '../utils/sageSyncImp'
+import { fetchAll } from '../utils/fetchAll'
+import { useAutoRefresh } from '../utils/useAutoRefresh'
 
 const gearPhotoUrl = (path) => supabase.storage.from('gear-photos').getPublicUrl(path).data.publicUrl
 // Tracy gets a confetti celebration when her own timesheet is saved here —
@@ -123,6 +126,8 @@ export default function AdminDashboard() {
   const [editSupplies, setEditSupplies] = useState([])
   const [timesheetJobs, setTimesheetJobs] = useState([])
   const [savingEdit, setSavingEdit] = useState(false)
+  const [editPhotoStatus, setEditPhotoStatus] = useState('')   // '' or 'Uploading 2 of 3…'
+  const [editPhotoError, setEditPhotoError] = useState('')
   const [addingNewJob, setAddingNewJob] = useState(false)
   const [newJobFields, setNewJobFields] = useState({ job_id: '', hours: '', description: '' })
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
@@ -145,7 +150,7 @@ export default function AdminDashboard() {
     time_in: '07:00', stated_time_out: '15:30', lunch_minutes: 30,
     entries: [{ job_id: '', hours: '', description: '' }],
     supplies: [{ job_id: '', supply_name: '', quantity: 1 }],
-    per_diem: 0, sort_order: 1
+    per_diem: 0, sort_order: 1, is_day_off: false
   })
   const [savingManual, setSavingManual] = useState(false)
   // Tracks the last { hours, lunch_minutes, stated_time_out } we auto-filled (see
@@ -188,9 +193,9 @@ export default function AdminDashboard() {
     supabase.schema('Cores').from('stat_holidays').select('holiday_date').then(({ data }) => setStatHolidays(new Set((data || []).map(r => r.holiday_date))))
     supabase.schema('Cores').from('jobs').select('*, vessels(name)').order('job_number').then(({ data }) => setJobs(data || []))
     // Excludes still-drafting GearPhotos supply lines (applied_at null) — not real until Applied.
-    supabase.schema('Cores').from('job_supplies').select('*, employees(id, name)').not('applied_at', 'is', null).order('work_date', { ascending: false }).then(({ data }) => setSupplies(data || []))
-    supabase.schema('Cores').from('gear_photos').select('*').then(({ data }) => setGearPhotos(data || []))
-    supabase.schema('Cores').from('daily_summary_posted').select('employee_id, work_date, posted_at, posted_by').then(({ data }) => setPostedDays(Object.fromEntries((data || []).map(r => [`${r.employee_id}|${r.work_date}`, { posted_at: r.posted_at, posted_by: r.posted_by }]))))
+    fetchAll(() => supabase.schema('Cores').from('job_supplies').select('*, employees(id, name)').not('applied_at', 'is', null).order('work_date', { ascending: false })).then(({ data }) => setSupplies(data || []))
+    fetchAll(() => supabase.schema('Cores').from('gear_photos').select('*')).then(({ data }) => setGearPhotos(data || []))
+    fetchAll(() => supabase.schema('Cores').from('daily_summary_posted').select('employee_id, work_date, posted_at, posted_by')).then(({ data }) => setPostedDays(Object.fromEntries((data || []).map(r => [`${r.employee_id}|${r.work_date}`, { posted_at: r.posted_at, posted_by: r.posted_by }]))))
   }, [])
 
   // Auto-refresh so one admin's edit (e.g. Niki zeroing out a per diem) shows up
@@ -201,12 +206,7 @@ export default function AdminDashboard() {
   useEffect(() => {
     editingRef.current = !!(editEntry || manualEntry || addingNewJob)
   })
-  useEffect(() => {
-    const id = setInterval(() => {
-      if (!editingRef.current) loadTimesheets({ silent: true })
-    }, 10000)
-    return () => clearInterval(id)
-  }, [])
+  useAutoRefresh(() => loadTimesheets({ silent: true }), { pausedRef: editingRef })
 
   // Default the Payroll tab's employee filter to everyone the first time employee
   // data loads — but only once, so it never overrides a user's own selection after.
@@ -218,14 +218,14 @@ export default function AdminDashboard() {
 
   // silent=true skips the loading-state flash — used by the background poll so
   // it doesn't blank out the Timesheets tab (loadingEntries===true replaces the
-  // whole results area, see render) every 30s, and doesn't alert() on a
+  // whole results area, see render) every cycle, and doesn't alert() on a
   // transient network hiccup the admin never asked to see.
   async function loadTimesheets({ silent = false } = {}) {
     if (!silent) setLoadingEntries(true)
-    const { data, error } = await supabase
+    const { data, error } = await fetchAll(() => supabase
       .schema('Cores').from('timesheet_entries')
       .select('*, employees(id, name), jobs(id, job_number, jobnum_pref, description, customers(name), vessels(name))')
-      .order('work_date', { ascending: false })
+      .order('work_date', { ascending: false }))
     if (error) {
       if (!silent) alert(`Failed to load timesheets: ${error.message}`)
       else console.error('Background refresh failed:', error.message)
@@ -251,6 +251,7 @@ export default function AdminDashboard() {
 
   async function openEdit(e, computedReg, computedOT) {
     setEditEntry(e)
+    setEditPhotoStatus(''); setEditPhotoError('')
     setEditFields({
       employee_id: e.employee_id,
       work_date:   e.work_date,
@@ -307,6 +308,10 @@ export default function AdminDashboard() {
   }
 
   async function saveEdit() {
+    // Hours must always land on a job (day-off / stat-pay rows have none by design).
+    if (!editFields.job_id && !editEntry.is_day_off && !editEntry.is_stat_pay) { alert('Pick a job — hours can\'t be saved without one.'); return }
+    const lockedJob = closedJobAmong([editEntry.job_id, editFields.job_id], jobs)
+    if (lockedJob) { alert(closedJobLockMessage(lockedJob)); return }
     if (!editFields.description?.trim()) { alert('Add a note describing what was done'); return }
     if (addingNewJob && newJobFields.job_id && newJobFields.hours && !newJobFields.description?.trim()) {
       alert('Add a note describing the new job')
@@ -396,6 +401,8 @@ export default function AdminDashboard() {
   }
 
   async function deleteEntry(entry) {
+    const lockedJob = closedJobAmong([entry.job_id], jobs)
+    if (lockedJob) { alert(closedJobLockMessage(lockedJob)); setConfirmDeleteId(null); return }
     const { error } = await supabase.schema('Cores').from('timesheet_entries').delete().eq('id', entry.id)
     if (error) { alert(`Delete failed: ${error.message}`); return }
     // job_supplies has no FK back to timesheet_entries — matched by
@@ -446,6 +453,11 @@ export default function AdminDashboard() {
       alert("This entry isn't linked to a submission — there's nothing to revert it to.")
       return
     }
+    // Every job line from the same text comes back with it, so any closed one locks the lot.
+    const { data: lines } = await supabase.schema('Cores').from('timesheet_entries')
+      .select('job_id').eq('source_submission_id', entry.source_submission_id)
+    const lockedJob = closedJobAmong([entry.job_id, ...(lines || []).map(l => l.job_id)], jobs)
+    if (lockedJob) { alert(closedJobLockMessage(lockedJob)); return }
     // job_supplies logged from the same text (not from a gear photo — those
     // carry source_photo_id instead) get cleaned up along with the entries
     // below. A supply already marked billed is real billing history, though —
@@ -549,6 +561,31 @@ export default function AdminDashboard() {
       alert('Pick employee and date')
       return
     }
+    // Day off with per diem (Jim, 2026-11-17): no times or jobs — goes to SMS
+    // Review as a day-off request for Niki to approve like any office entry.
+    if (manualFields.is_day_off) {
+      setSavingManual(true)
+      try {
+        const { error } = await submitDayOff(supabase, {
+          employeeId: manualFields.employee_id, workDate: manualFields.work_date,
+          perDiem: Number(manualFields.per_diem) || 0, adminName: getAdminName(),
+        })
+        if (error) { alert(error.message); return }
+        await loadTimesheets()
+        setManualEntry(null)
+        setAutoFilled({ hours: null, lunch_minutes: null, stated_time_out: null, description: null, job_id: null })
+        setManualFields({
+          employee_id: '', work_date: toYMD(new Date()),
+          time_in: '07:00', stated_time_out: '15:30', lunch_minutes: 30,
+          entries: [{ job_id: '', hours: '', description: '' }],
+          supplies: [{ job_id: '', supply_name: '', quantity: 1 }],
+          per_diem: 0, sort_order: 1, is_day_off: false
+        })
+      } finally {
+        setSavingManual(false)
+      }
+      return
+    }
     // Hours may be 0 — that's how a day with no real work still gets logged
     // (so it shows as submitted instead of looking like a missing day).
     const validEntries = manualFields.entries.filter(e => e.job_id && e.hours !== '' && Number(e.hours) >= 0)
@@ -610,7 +647,7 @@ export default function AdminDashboard() {
         time_in: '07:00', stated_time_out: '15:30', lunch_minutes: 30,
         entries: [{ job_id: '', hours: '', description: '' }],
         supplies: [{ job_id: '', supply_name: '', quantity: 1 }],
-        per_diem: 0, sort_order: 1
+        per_diem: 0, sort_order: 1, is_day_off: false
       })
     } finally {
       setSavingManual(false)
@@ -961,6 +998,26 @@ export default function AdminDashboard() {
     setManualFields(f => ({ ...f, ...next }))
   }
 
+  // Office adding photos that came in another way (e.g. Greg emailed them to
+  // Tracy). Saved straight away as gear_photos rows under the entry's own
+  // employee/job/date — that's how the 📷 column, Gear Photos and job reports
+  // find them — marked 'office-upload'. Save/Cancel don't touch them. Uses the
+  // entry as saved, not unsaved edits in the form.
+  async function uploadEditPhotos(files) {
+    const e = editEntry
+    const job = jobs.find(j => j.id === e.job_id)
+    if (!job) { setEditPhotoError('This entry has no job — photos need a job to go with.'); return }
+    setEditPhotoError(''); setEditPhotoStatus('Uploading…')
+    const { error } = await addTechPhotos(supabase, {
+      employeeId: e.employee_id, ymd: e.work_date, job, files, fromPhone: 'office-upload',
+      onProgress: (n, total) => setEditPhotoStatus(total > 1 ? `Uploading ${n} of ${total}…` : 'Uploading…'),
+    })
+    const { data } = await fetchAll(() => supabase.schema('Cores').from('gear_photos').select('*'))
+    if (data) setGearPhotos(data)
+    if (error) setEditPhotoError(error.message)
+    setEditPhotoStatus('')
+  }
+
   function openPhotoGroup(title, photos) {
     setPhotoGroup({ title, photos: [...photos].sort((a, b) => b.created_at.localeCompare(a.created_at)) })
   }
@@ -1188,6 +1245,12 @@ export default function AdminDashboard() {
         supplyName: s.supply_name,
         description: s.description || '',
       })),
+      // One line per distinct job on the sheet, for billing. SHOP and Unknown
+      // aren't billable jobs, so their boilerplate descriptions are left off.
+      jobDescriptions: [...new Map(dayEntries
+        .filter(e => e.jobs?.job_number && !['shop', 'unknown'].includes(e.jobs.job_number.trim().toLowerCase()))
+        .map(e => [e.jobs.job_number, { jobNumber: e.jobs.job_number, description: (e.jobs.description || '').trim() }])
+      ).values()],
       employeeSignature,
       supervisorSignature,
       postedAt: dayPostedInfo?.posted_at,
@@ -1486,6 +1549,42 @@ export default function AdminDashboard() {
               <button onClick={() => setEditSupplies([...editSupplies, { job_id: '', supply_name: '', quantity: 1 }])} style={{ padding: '0.4rem 0.8rem', border: '1px solid #ccc', borderRadius: '4px', background: '#f9f9f9', cursor: 'pointer', fontSize: '0.85rem', marginTop: '0.25rem' }}>+ Add supply</button>
             </div>
 
+            {editEntry.job_id && (() => {
+              const entryPhotos = gearPhotos
+                .filter(p => p.job_id === editEntry.job_id && p.employee_id === editEntry.employee_id && p.work_date === editEntry.work_date)
+                .sort((a, b) => b.created_at.localeCompare(a.created_at))
+              const jobNumber = jobs.find(j => j.id === editEntry.job_id)?.job_number ?? '?'
+              const empName = employees.find(x => x.id === editEntry.employee_id)?.name ?? ''
+              return (
+                <div style={{ marginTop: '1rem' }}>
+                  <div style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: '0.5rem', color: '#555' }}>
+                    Photos {entryPhotos.length > 0 && <span style={{ fontWeight: 400, color: '#888' }}>({entryPhotos.length})</span>}
+                  </div>
+                  {entryPhotos.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.5rem' }}>
+                      {entryPhotos.map(p => (
+                        <div key={p.id} title="Open photos"
+                          onClick={() => openPhotoGroup(`${jobNumber} — ${empName} — ${fmtDate(editEntry.work_date)}`, entryPhotos)}
+                          style={{ width: 64, height: 64, borderRadius: '4px', overflow: 'hidden', border: '1px solid #ddd', cursor: 'pointer', background: '#f4f4f4' }}>
+                          <MediaThumb src={gearPhotoUrl(p.thumb_path || p.storage_path)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <label style={{ display: 'inline-block', position: 'relative', overflow: 'hidden', padding: '0.4rem 0.8rem', border: '1px solid #ccc', borderRadius: '4px', background: '#f9f9f9', cursor: editPhotoStatus ? 'default' : 'pointer', fontSize: '0.85rem', opacity: editPhotoStatus ? 0.6 : 1 }}>
+                    {editPhotoStatus || '+ Add photos'}
+                    <input type="file" accept="image/*,video/*" multiple disabled={!!editPhotoStatus}
+                      style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0, cursor: 'inherit' }}
+                      onChange={ev => { const fs = [...(ev.target.files || [])]; ev.target.value = ''; if (fs.length) uploadEditPhotos(fs) }} />
+                  </label>
+                  <div style={{ fontSize: '0.78rem', color: '#888', marginTop: '0.3rem' }}>
+                    For photos sent another way (e.g. emailed). They save straight away under {empName || 'this employee'}, job {jobNumber}, this date — Save/Cancel don't affect them.
+                  </div>
+                  {editPhotoError && <div style={{ fontSize: '0.85rem', color: '#c0392b', marginTop: '0.3rem' }}>{editPhotoError}</div>}
+                </div>
+              )
+            })()}
+
             {!addingNewJob ? (
               <button onClick={() => setAddingNewJob(true)} style={{ padding: '0.6rem 1rem', border: '1px solid #0066cc', borderRadius: '4px', background: '#f0f5ff', cursor: 'pointer', color: '#0066cc', fontWeight: 600, fontSize: '0.9rem', marginTop: '1rem', width: '100%' }}>+ Add another job to this timesheet</button>
             ) : (
@@ -1525,6 +1624,13 @@ export default function AdminDashboard() {
                 <label style={{ display: 'block', fontSize: '0.85rem', color: '#555', marginBottom: '0.3rem', fontWeight: 600 }}>Date</label>
                 <input type="date" style={inputStyle} value={manualFields.work_date} onChange={e => applyManualFieldChange({ work_date: e.target.value })} />
               </div>
+              <div style={{ gridColumn: '1 / -1' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem', color: '#333', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={!!manualFields.is_day_off} onChange={e => setManualFields(f => ({ ...f, is_day_off: e.target.checked }))} />
+                  <span><strong>Day off</strong> (no work — per diem?)</span>
+                </label>
+              </div>
+              {!manualFields.is_day_off && (<>
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', color: '#555', marginBottom: '0.3rem' }}>Time In</label>
                 <input type="time" style={inputStyle} value={manualFields.time_in} onChange={e => applyManualTimeChange({ time_in: e.target.value })} />
@@ -1537,6 +1643,7 @@ export default function AdminDashboard() {
                 <label style={{ display: 'block', fontSize: '0.85rem', color: '#555', marginBottom: '0.3rem' }}>Lunch (min)</label>
                 <input type="number" min="0" style={inputStyle} value={manualFields.lunch_minutes} onChange={e => applyManualTimeChange({ lunch_minutes: Number(e.target.value) })} />
               </div>
+              </>)}
               <div>
                 <label style={{ display: 'block', fontSize: '0.85rem', color: '#555', marginBottom: '0.3rem' }}>Per Diem</label>
                 <select style={inputStyle} value={manualFields.per_diem || 0} onChange={e => setManualFields(f => ({ ...f, per_diem: Number(e.target.value) }))}>
@@ -1549,6 +1656,7 @@ export default function AdminDashboard() {
               </div>
             </div>
 
+            {!manualFields.is_day_off && (<>
             <div style={{ marginBottom: '1rem' }}>
               <div style={{ fontSize: '0.9rem', fontWeight: 600, marginBottom: '0.5rem', color: '#555' }}>Jobs</div>
               {manualFields.entries.map((entry, i) => (
@@ -1607,11 +1715,12 @@ export default function AdminDashboard() {
               ))}
               <button onClick={() => setManualFields(f => ({ ...f, supplies: [...f.supplies, { job_id: '', supply_name: '', quantity: 1 }] }))} style={{ padding: '0.4rem 0.8rem', border: '1px solid #ccc', borderRadius: '4px', background: '#f9f9f9', cursor: 'pointer', fontSize: '0.85rem', marginTop: '0.25rem' }}>+ Add supply</button>
             </div>
+            </>)}
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem' }}>
               <button onClick={() => { setManualEntry(null); setAutoFilled({ hours: null, lunch_minutes: null, stated_time_out: null, description: null, job_id: null }) }} style={{ padding: '0.5rem 1.1rem', border: '1px solid #ccc', borderRadius: '4px', background: '#fff', cursor: 'pointer' }}>Cancel</button>
               <button onClick={saveManualEntry} disabled={savingManual} style={{ padding: '0.5rem 1.1rem', background: '#0066cc', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 600 }}>
-                {savingManual ? 'Saving…' : 'Save Entry'}
+                {savingManual ? 'Saving…' : manualFields.is_day_off ? 'Send Day Off to SMS Review' : 'Save Entry'}
               </button>
             </div>
           </div>
@@ -1716,7 +1825,11 @@ export default function AdminDashboard() {
                     b.work_date.localeCompare(a.work_date) || (a.sort_order ?? 1) - (b.sort_order ?? 1)
                   )
                   return (
-                    <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
+                    // minWidth + the scrolling wrapper: below ~1000px the fixed
+                    // columns get too narrow for words like "Clearwater", so the
+                    // table scrolls sideways instead of squashing.
+                    <div style={{ overflowX: 'auto' }}>
+                    <table style={{ width: '100%', minWidth: '1000px', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
                       <colgroup>
                         {/* Explicit widths so Description (the one column with real
                             prose) gets the room it needs — left to auto layout, the
@@ -1724,15 +1837,15 @@ export default function AdminDashboard() {
                             like the action buttons, wrapping every word onto its own
                             line. table-layout: fixed makes these the real column
                             widths, so the narrower columns wrap too when they need to. */}
-                        <col style={{ width: '12%' }} />
+                        <col style={{ width: '10%' }} />
+                        <col style={{ width: '7%' }} />
+                        <col style={{ width: '11%' }} />
+                        <col style={{ width: '11%' }} />
+                        <col style={{ width: '4%' }} />
+                        <col style={{ width: '4%' }} />
+                        <col style={{ width: '4%' }} />
+                        <col style={{ width: '30%' }} />
                         <col style={{ width: '5%' }} />
-                        <col style={{ width: '8%' }} />
-                        <col style={{ width: '8%' }} />
-                        <col style={{ width: '5%' }} />
-                        <col style={{ width: '5%' }} />
-                        <col style={{ width: '5%' }} />
-                        <col style={{ width: '32%' }} />
-                        <col style={{ width: '6%' }} />
                         <col style={{ width: '14%' }} />
                       </colgroup>
                       <thead>
@@ -1757,9 +1870,9 @@ export default function AdminDashboard() {
                                   it. Wrapping onto two lines if it's ever tight
                                   is the safe failure mode. */}
                               <td style={{ padding: '0.75rem', color: '#555' }}>{fmtDate(e.work_date)}</td>
-                              <td style={{ padding: '0.75rem', ...linkStyle }}>{e.jobs?.job_number ?? (e.is_day_off ? 'Day off' : e.is_stat_pay ? 'Stat pay' : '—')}</td>
-                              <td style={{ padding: '0.75rem', color: '#666' }}>{e.jobs?.customers?.name ?? '—'}</td>
-                              <td style={{ padding: '0.75rem', color: '#888' }}>{e.jobs?.vessels?.name ?? '—'}</td>
+                              <td style={{ padding: '0.75rem', overflowWrap: 'anywhere', ...linkStyle }}>{e.jobs?.job_number ?? (e.is_day_off ? 'Day off' : e.is_stat_pay ? 'Stat pay' : '—')}</td>
+                              <td style={{ padding: '0.75rem', color: '#666', overflowWrap: 'anywhere' }}>{e.jobs?.customers?.name ?? '—'}</td>
+                              <td style={{ padding: '0.75rem', color: '#888', overflowWrap: 'anywhere' }}>{e.jobs?.vessels?.name ?? '—'}</td>
                               <td style={{ padding: '0.75rem', textAlign: 'center', color: '#2d6a38', fontWeight: 600 }}>{fmtHours(reg)}</td>
                               <td style={{ padding: '0.75rem', textAlign: 'center', color: ot > 0 ? '#c0392b' : '#ddd', fontWeight: ot > 0 ? 600 : 400 }}>{ot > 0 ? fmtHours(ot) : '—'}</td>
                               <td style={{ padding: '0.75rem', textAlign: 'center', color: perDiem > 0 ? '#8B4513' : '#ddd' }}>{perDiem > 0 ? `×${perDiem}` : '—'}</td>
@@ -1816,6 +1929,7 @@ export default function AdminDashboard() {
                         })}
                       </tbody>
                     </table>
+                    </div>
                   )
                 })()}
               </div>
@@ -2665,16 +2779,7 @@ export default function AdminDashboard() {
         )
       })()}
 
-      {photoLightbox && (
-        <div
-          onClick={() => setPhotoLightbox(null)}
-          style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 1100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', cursor: 'zoom-out' }}
-        >
-          <div onClick={e => e.stopPropagation()} style={{ maxWidth: '100%', maxHeight: '100%' }}>
-            <MediaViewer src={gearPhotoUrl(photoLightbox.storage_path)} alt="" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 4 }} />
-          </div>
-        </div>
-      )}
+      {photoLightbox && <PhotoLightbox photo={photoLightbox} onClose={() => setPhotoLightbox(null)} zIndex={1100} />}
 
     </div>
   )

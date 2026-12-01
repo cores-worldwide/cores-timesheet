@@ -2,13 +2,17 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../supabaseClient'
 import { ensureStatPay } from '../utils/statPay'
 import { fmtHours } from '../utils/format'
-import { approvalBlockers, logBlockedApproval } from '../utils/entrySave'
+import { approvalBlockers, jobNumberBlockers, jobNumberState, logBlockedApproval } from '../utils/entrySave'
 import { looksLikeSameSupply } from '../utils/supplyMatch'
+import { dayOffConflict, workDayConflict } from '../utils/dayOff'
 import MultiSelectDropdown from './MultiSelectDropdown'
 import PersonPicker from './PersonPicker'
 import { getAdminName } from './PasswordGate'
 import MediaThumb from './MediaThumb'
-import MediaViewer from './MediaViewer'
+import { addTechPhotos } from '../utils/media'
+import PhotoLightbox from './PhotoLightbox'
+import { fetchAll } from '../utils/fetchAll'
+import { useAutoRefresh } from '../utils/useAutoRefresh'
 
 // Rounds a minute delta to the nearest quarter hour, as hours (e.g. -150 -> -2.5)
 const deltaMinsToHours = (mins) => Math.round(mins / 15) / 4
@@ -26,6 +30,55 @@ const STATUS_COLORS = {
   rejected:   '#cc2222',
 }
 
+// The only per diem values the database accepts (CHECK constraint on both
+// sms_submissions.per_diem and timesheet_entries.per_diem).
+const PER_DIEM_VALUES = new Set([0, 0.25, 0.5, 0.75, 1])
+
+// The day's per diem multiplier for a submission.
+function dayPerDiem(sub) {
+  // Case-insensitive: Claude is told to return lowercase "none" but
+  // occasionally capitalizes it like normal English ("None"), which an
+  // exact-match check treats as a real location — silently granting per
+  // diem nobody claimed. Confirmed in production against Wade Kenney's
+  // and Finn Jones's submissions (2026-08-27).
+  const hasPD = sub.per_diem_location && sub.per_diem_location.trim().toLowerCase() !== 'none'
+
+  // per_diem_location is free text and doubles as the answer to "how much
+  // per diem" — sometimes it's a real place ("Halifax", meaning a full
+  // day), sometimes the employee texts the fraction straight into it
+  // (".5"). If it parses as one of the actual allowed multipliers, treat
+  // it as the stated amount rather than "a location is present ⇒ x1" —
+  // otherwise quick-approving straight from the pending list (without
+  // opening the Edit modal, which is the only place #124/#125 protected)
+  // silently rounds a texted ".5" up to a full 1 (Jim, 2026-09-16, same
+  // complaint as Niki's original 2026-09-14 report — this reproduced it
+  // again live via SMS Review's one-click Approve).
+  const locationAsAmount = hasPD ? Number(sub.per_diem_location.trim()) : NaN
+
+  // The multiplier Niki picked in the Edit modal wins. Falls back to the
+  // original "a location means x1" rule when she hasn't set one, so every
+  // submission from before per_diem existed approves exactly as it used to.
+  // Before this, approval hardcoded 1 whenever a location was present —
+  // typing ".5" into the location box set the multiplier to 1 anyway
+  // (reported via Niki, 2026-09-14: "if she puts in .5 on sms then on the
+  // timesheet it switched to a 1").
+  return sub.per_diem != null
+    ? Number(sub.per_diem)
+    : (PER_DIEM_VALUES.has(locationAsAmount) ? locationAsAmount : (hasPD ? 1 : 0))
+}
+
+// Per diem for each job line, in entry order. Niki can split the day's per
+// diem across jobs in the Edit modal (e.g. two ships in St. John's: ×0.5 each),
+// stored as per_diem on each entry in the submission's entries JSON. If she
+// hasn't split it, the whole day's per diem goes on the first job, as before.
+// Every report sums per_diem per day, so a split still totals the same.
+function entryPerDiems(sub) {
+  const entries = sub.entries || []
+  if (entries.some(e => e.per_diem != null)) return entries.map(e => Number(e.per_diem) || 0)
+  const day = dayPerDiem(sub)
+  return entries.map((_, i) => (i === 0 ? day : 0))
+}
+
 export default function SmsReview({ onApproved, initialFilter = 'submitted' } = {}) {
   const [submissions, setSubmissions] = useState([])
   const [jobs, setJobs]               = useState([])
@@ -38,7 +91,15 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   // acts as a single-day filter rather than an open-ended range.
   const [dateFrom, setDateFrom]       = useState('')
   const [dateTo, setDateTo]           = useState('')
-  const [sortBy, setSortBy]           = useState('recent')
+  // Sort choice sticks per person (keyed by the office-login name) in this browser.
+  const sortKey = `cores_sms_review_sort:${getAdminName().toLowerCase()}`
+  const [sortBy, setSortByState]      = useState(() => {
+    try { return localStorage.getItem(sortKey) || 'recent' } catch { return 'recent' }
+  })
+  const setSortBy = v => {
+    setSortByState(v)
+    try { localStorage.setItem(sortKey, v) } catch { /* storage unavailable — sort just won't stick */ }
+  }
   const [loading, setLoading]         = useState(true)
   const [expanded, setExpanded]       = useState({})
   const [acting, setActing]           = useState(null)
@@ -71,16 +132,13 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   const [adminNoteDrafts, setAdminNoteDrafts] = useState({})
   const [adminNoteStatus, setAdminNoteStatus] = useState({})
 
-  // Test harness
-  const [testOpen, setTestOpen]   = useState(false)
-  const [testPhone, setTestPhone] = useState('5068667302')
-  const [testMsg, setTestMsg]     = useState('')
-  const [testReply, setTestReply] = useState(null)
-  const [testLoading, setTestLoading] = useState(false)
 
   // Edit modal
   const [editModal, setEditModal]   = useState(null)
   const [editFields, setEditFields] = useState({})
+  const [editPhotoJob, setEditPhotoJob]       = useState('')   // job id the next added photos go under
+  const [editPhotoStatus, setEditPhotoStatus] = useState('')   // '' or 'Uploading 2 of 3…'
+  const [editPhotoError, setEditPhotoError]   = useState('')
 
   // silent=true skips the "Loading…" banner — used by the background poll so a
   // refresh that finds nothing new doesn't flash text at the top of the list
@@ -89,12 +147,16 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
     if (!silent) setLoading(true)
     const ninetyDaysAgo = new Date(); ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90)
     const [{ data: subs }, { data: j }, { data: emps }, { data: photos }, { data: approvedDays }, { data: applied }] = await Promise.all([
-      supabase.schema('Cores').from('sms_submissions').select('*').order('updated_at', { ascending: false }),
-      supabase.schema('Cores').from('jobs').select('id, job_number, description').eq('status', 'open'),
+      fetchAll(() => supabase.schema('Cores').from('sms_submissions').select('*').order('updated_at', { ascending: false })),
+      // ALL jobs, closed included. This used to load open jobs only, so every
+      // text on a job that later closed read "✗ not found" (Robin, Oct 6, job
+      // 4974) and approving one saved the hours with no job at all. Closed
+      // and mistyped job numbers are now blocked by approvalBlockers instead.
+      supabase.schema('Cores').from('jobs').select('id, job_number, description, status'),
       supabase.schema('Cores').from('employees').select('id, name, active'),
-      supabase.schema('Cores').from('gear_photos').select('id, job_id, storage_path, thumb_path, employee_id, work_date, created_at').not('job_id', 'is', null),
-      supabase.schema('Cores').from('timesheet_entries').select('employee_id, work_date').gte('work_date', ninetyDaysAgo.toISOString().slice(0, 10)),
-      supabase.schema('Cores').from('job_supplies').select('id, employee_id, work_date, supply_name, quantity, job_id, billed_at, source_photo_id, jobs(job_number)').not('applied_at', 'is', null).is('sms_submission_id', null).gte('work_date', ninetyDaysAgo.toISOString().slice(0, 10)),
+      fetchAll(() => supabase.schema('Cores').from('gear_photos').select('id, job_id, storage_path, thumb_path, employee_id, work_date, created_at').not('job_id', 'is', null)),
+      fetchAll(() => supabase.schema('Cores').from('timesheet_entries').select('employee_id, work_date').gte('work_date', ninetyDaysAgo.toISOString().slice(0, 10))),
+      fetchAll(() => supabase.schema('Cores').from('job_supplies').select('id, employee_id, work_date, supply_name, quantity, job_id, billed_at, source_photo_id, jobs(job_number)').not('applied_at', 'is', null).is('sms_submission_id', null).gte('work_date', ninetyDaysAgo.toISOString().slice(0, 10))),
     ])
     setSubmissions(subs || [])
     setJobs(j || [])
@@ -116,12 +178,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   useEffect(() => {
     editingRef.current = !!editModal || !!acting
   })
-  useEffect(() => {
-    const id = setInterval(() => {
-      if (!editingRef.current) load({ silent: true })
-    }, 10000)
-    return () => clearInterval(id)
-  }, [load])
+  useAutoRefresh(() => load({ silent: true }), { pausedRef: editingRef })
 
   // "Pending" also surfaces still-open conversations (status='collecting') — otherwise a
   // tech who never answers a follow-up question (lunch/PD/supplies) vanishes from view
@@ -204,30 +261,29 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
 
   const toggle = (id) => setExpanded(p => ({ ...p, [id]: !p[id] }))
 
-  // ── Test harness ──────────────────────────────────────────────────────────
-  async function sendTest() {
-    if (!testMsg.trim()) return
-    setTestLoading(true)
-    setTestReply(null)
-    try {
-      const res = await fetch(FUNCTION_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${ANON_KEY}` },
-        body: JSON.stringify({ from_phone: testPhone, body: testMsg }),
-      })
-      const data = await res.json()
-      setTestReply(data.reply || JSON.stringify(data))
-      setTestMsg('')
-      await load()
-    } catch (e) {
-      setTestReply('Error: ' + e.message)
-    }
-    setTestLoading(false)
-  }
-
   // ── Approve ───────────────────────────────────────────────────────────────
   async function approve(sub) {
     const entries = sub.entries || []
+    // A day off and worked hours on the same date would pay per diem twice
+    // (2026-11-17), whichever is approved second is refused.
+    if (!sub.is_stat_grant) {
+      const { data: approvedEntries, error: dayErr } = await supabase.schema('Cores').from('timesheet_entries')
+        .select('hours, is_day_off, is_stat_pay').eq('employee_id', sub.employee_id).eq('work_date', sub.work_date)
+      if (dayErr) { alert(`Couldn't check that day: ${dayErr.message}`); return }
+      const conflict = sub.is_day_off
+        ? dayOffConflict({ approvedEntries: approvedEntries || [] })
+        : workDayConflict({ approvedEntries: approvedEntries || [] })
+      if (conflict) {
+        logBlockedApproval(supabase, sub, [conflict], getAdminName())
+        alert(`Can't approve yet:\n\n• ${conflict}`)
+        return
+      }
+    }
+    // Texted supplies that match a line the SMS bot already added from a photo
+    // (applied_by 'Auto (photo)'). A photo of one can often means two were used,
+    // so on approve the photo line is raised to the texted quantity instead of a
+    // second line being added (Jim, 2026-09-30).
+    const autoPhotoMatches = new Map() // texted supply object -> existing job_supplies row
     // Day-off requests and auto stat-pay grants have no job/hours/time to
     // validate against a job list — neither of this block applies (see their
     // dedicated branches right after the atomic claim).
@@ -241,7 +297,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
       // click is also written to approval_block_log.
       const blockers = []
       if (entries.some(e => !e.description?.trim())) blockers.push('Every job needs a note describing what was done.')
-      blockers.push(...approvalBlockers(sub))
+      blockers.push(...approvalBlockers(sub, jobs))
       if (blockers.length > 0) {
         logBlockedApproval(supabase, sub, blockers, getAdminName())
         alert(`Can't approve yet:\n\n• ${blockers.join('\n• ')}\n\nClick Edit to fix it, then approve.`)
@@ -257,14 +313,18 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
         const jobIds = [...new Set(suppliesToApprove.map(s => jobIdFor(s.job_number)).filter(Boolean))]
         if (jobIds.length > 0) {
           const { data: existing } = await supabase.schema('Cores').from('job_supplies')
-            .select('supply_name, job_id, source_photo_id')
+            .select('id, supply_name, quantity, job_id, source_photo_id, applied_by, billed_at')
             .eq('employee_id', sub.employee_id).eq('work_date', sub.work_date).in('job_id', jobIds)
             .not('applied_at', 'is', null)
           const dupes = []
           for (const s of suppliesToApprove) {
             const jobId = jobIdFor(s.job_number)
             const hit = (existing || []).find(r => r.job_id === jobId && looksLikeSameSupply(s.supply_name, r.supply_name))
-            if (hit) dupes.push({ name: s.supply_name, existing: hit.supply_name, source: hit.source_photo_id ? 'a gear photo' : 'another entry' })
+            if (hit && hit.applied_by === 'Auto (photo)' && !hit.billed_at && ![...autoPhotoMatches.values()].includes(hit)) {
+              autoPhotoMatches.set(s, hit)
+            } else if (hit) {
+              dupes.push({ name: s.supply_name, existing: hit.supply_name, source: hit.source_photo_id ? 'a gear photo' : 'another entry' })
+            }
           }
           // Just tell her exactly what's already there and let her decide —
           // she knows whether this is the same item or a second one.
@@ -302,7 +362,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
     if (sub.is_day_off) {
       const { error } = await supabase.schema('Cores').from('timesheet_entries').insert({
         employee_id: sub.employee_id, work_date: sub.work_date, job_id: null,
-        hours: 0, ot_hours: 0, description: 'Day off', per_diem: 0,
+        hours: 0, ot_hours: 0, description: 'Day off', per_diem: dayPerDiem(sub),
         is_day_off: true, entry_source: 'sms', source_submission_id: sub.id,
         approved_by_name: getAdminName(), approved_at: new Date().toISOString(),
       })
@@ -353,36 +413,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
       return
     }
 
-    // Case-insensitive: Claude is told to return lowercase "none" but
-    // occasionally capitalizes it like normal English ("None"), which an
-    // exact-match check treats as a real location — silently granting per
-    // diem nobody claimed. Confirmed in production against Wade Kenney's
-    // and Finn Jones's submissions (2026-08-27).
-    const hasPD = sub.per_diem_location && sub.per_diem_location.trim().toLowerCase() !== 'none'
-
-    // per_diem_location is free text and doubles as the answer to "how much
-    // per diem" — sometimes it's a real place ("Halifax", meaning a full
-    // day), sometimes the employee texts the fraction straight into it
-    // (".5"). If it parses as one of the actual allowed multipliers, treat
-    // it as the stated amount rather than "a location is present ⇒ x1" —
-    // otherwise quick-approving straight from the pending list (without
-    // opening the Edit modal, which is the only place #124/#125 protected)
-    // silently rounds a texted ".5" up to a full 1 (Jim, 2026-09-16, same
-    // complaint as Niki's original 2026-09-14 report — this reproduced it
-    // again live via SMS Review's one-click Approve).
-    const PER_DIEM_VALUES = new Set([0, 0.25, 0.5, 0.75, 1])
-    const locationAsAmount = hasPD ? Number(sub.per_diem_location.trim()) : NaN
-
-    // The multiplier Niki picked in the Edit modal wins. Falls back to the
-    // original "a location means x1" rule when she hasn't set one, so every
-    // submission from before per_diem existed approves exactly as it used to.
-    // Before this, approval hardcoded 1 whenever a location was present —
-    // typing ".5" into the location box set the multiplier to 1 anyway
-    // (reported via Niki, 2026-09-14: "if she puts in .5 on sms then on the
-    // timesheet it switched to a 1").
-    const pdMultiplier = sub.per_diem != null
-      ? Number(sub.per_diem)
-      : (PER_DIEM_VALUES.has(locationAsAmount) ? locationAsAmount : (hasPD ? 1 : 0))
+    const pdByEntry = entryPerDiems(sub)
 
     // Map job numbers to IDs — case-insensitive so "shop"/"Shop"/"SHOP" all match
     const jobMap = {}
@@ -406,10 +437,9 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
       // own Edit modal for an already-approved entry.
       ot_hours:    e.ot_override ? Number(e.ot_hours) : null,
       description: e.description || null,
-      // per_diem is a multiplier (×0.5 half, ×1 standard, ×2 double), not a
-      // dollar amount. Only the day's first entry carries it — it's per day,
-      // not per job.
-      per_diem:    i === 0 ? pdMultiplier : 0,
+      // per_diem is a multiplier (×0.25 to ×1), not a dollar amount — the
+      // day's amount on the first job, or Niki's per-job split (entryPerDiems).
+      per_diem:    pdByEntry[i],
       sort_order:  i + 1,
       // Carry the day's shift times onto the entries so the Edit modal and PDF
       // work even if the sms_submission is later cleaned up
@@ -435,7 +465,16 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
     }
 
     // Supplies go to job_supplies for job cost reporting (no pricing — invoicing adds that)
-    const supplies = (sub.supplies || []).filter(s => s.supply_name?.trim())
+    for (const [s, row] of autoPhotoMatches) {
+      // Larger of the two: a text with no number parses as 1 and mustn't undercut
+      // a photo that clearly shows two cans.
+      const qty = Math.max(Number(s.quantity) > 0 ? Number(s.quantity) : 1, Number(row.quantity) || 0)
+      if (qty !== Number(row.quantity)) {
+        const { error } = await supabase.schema('Cores').from('job_supplies').update({ quantity: qty }).eq('id', row.id)
+        if (error) alert(`Couldn't update the quantity on "${row.supply_name}" from the photo: ${error.message}`)
+      }
+    }
+    const supplies = (sub.supplies || []).filter(s => s.supply_name?.trim() && !autoPhotoMatches.has(s))
     if (supplies.length > 0) {
       const supplyRows = supplies.map(s => ({
         job_id:            jobMap[(s.job_number || '').toUpperCase()] || null,
@@ -465,6 +504,10 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   async function reject(sub) {
     const reason = (rejectDrafts[sub.id] || '').trim()
     if (!reason) return
+    // A closed or mistyped job number is a reason to Edit, not Delete —
+    // deleting drops the hours entirely instead of moving them to the right job.
+    if (jobNumberBlockers(sub, jobs).length > 0 &&
+        !confirm(`This day is on a closed or wrong job number. Deleting it removes ${employeeName(sub.employee_id)}'s hours completely — they won't be paid or charged anywhere.\n\nTo keep the hours, Cancel, then click Edit and change the job number.\n\nDelete anyway?`)) return
     setActing(sub.id)
     const { error } = await supabase.schema('Cores').from('sms_submissions')
       .update({ status: 'rejected', rejection_reason: reason, updated_at: new Date().toISOString() }).eq('id', sub.id)
@@ -507,6 +550,18 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
     setActing(null)
   }
 
+  // ── Per diem on a day off ─────────────────────────────────────────────────
+  // Saved straight away; `acting` disables Approve until the save lands, so
+  // approving right after a change always uses the new value.
+  async function saveDayOffPerDiem(sub, perDiem) {
+    setActing(sub.id)
+    const { error } = await supabase.schema('Cores').from('sms_submissions')
+      .update({ per_diem: perDiem, updated_at: new Date().toISOString() }).eq('id', sub.id)
+    if (error) alert('Error saving per diem: ' + error.message)
+    else setSubmissions(p => p.map(x => x.id === sub.id ? { ...x, per_diem: perDiem } : x))
+    setActing(null)
+  }
+
   // ── Text the employee a note ─────────────────────────────────────────────
   // Sends an SMS referencing this submission's work date, then reopens it as
   // 'collecting' so a reply merges back into the same submission (edge
@@ -536,8 +591,44 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   }
 
   // ── Edit modal ────────────────────────────────────────────────────────────
+  // Office adding photos that came in another way (e.g. Greg emailed them to
+  // Tracy). Saved straight away as gear_photos rows under the submission's
+  // employee + date and the picked job — the same match the 📷 column, Gear
+  // Photos and job reports use — marked from_phone 'office-upload'. Save and
+  // Cancel don't touch them. No job picked → pending_context, so it lands in
+  // Gear Photos' "needs ship/job" queue rather than getting lost.
+  async function uploadEditPhotos(files) {
+    const sub = editModal
+    if (!sub.employee_id || !sub.work_date) { setEditPhotoError('Save an employee and date on this submission first.'); return }
+    const job = jobs.find(j => j.id === editPhotoJob) || null
+    setEditPhotoError(''); setEditPhotoStatus('Uploading…')
+    const { error } = await addTechPhotos(supabase, {
+      employeeId: sub.employee_id, ymd: sub.work_date, job, files, fromPhone: 'office-upload',
+      onProgress: (n, total) => setEditPhotoStatus(total > 1 ? `Uploading ${n} of ${total}…` : 'Uploading…'),
+    })
+    const { data } = await fetchAll(() => supabase.schema('Cores').from('gear_photos').select('id, job_id, storage_path, thumb_path, employee_id, work_date, created_at').not('job_id', 'is', null))
+    if (data) setGearPhotos(data)
+    if (error) setEditPhotoError(error.message)
+    else if (!job) setEditPhotoError('Saved with no job — find it in Gear Photos under "needs ship/job".')
+    setEditPhotoStatus('')
+  }
+
+  // Jobs on this submission as saved (not unsaved edits in the form) that
+  // match a real job — the ones office-added photos can go under.
+  const savedSubJobs = (sub) => {
+    const ids = new Set()
+    for (const e of sub?.entries || []) {
+      const j = jobs.find(x => x.job_number === (e.job_number || '').trim())
+      if (j) ids.add(j.id)
+    }
+    return jobs.filter(j => ids.has(j.id))
+  }
+
   function openEdit(sub) {
     setEditModal(sub)
+    const subJobs = savedSubJobs(sub)
+    setEditPhotoJob(subJobs.length === 1 ? subJobs[0].id : '')
+    setEditPhotoStatus(''); setEditPhotoError('')
     setEditFields({
       employee_id:       sub.employee_id || '',
       work_date:         sub.work_date || '',
@@ -554,8 +645,12 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
       // blank to auto-split" — see saveEdit().
       entries:           (sub.entries || []).map(e => ({
         job_number:  e.job_number || '',
+        // The number the tech first gave — kept so "was 4974" still shows
+        // after the office changes it (mobile entries have no text to look back at).
+        texted_job_number: e.texted_job_number || e.job_number || '',
         reg_hours:   String(e.reg_hours ?? e.hours ?? ''),
         ot_hours:    String(e.ot_hours ?? 0),
+        per_diem:    e.per_diem != null ? String(e.per_diem) : '',
         description: e.description || '',
       })),
       supplies:          (sub.supplies || []).map(s => ({
@@ -569,7 +664,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   const setEntryField = (i, field, value) =>
     setEditFields(p => ({ ...p, entries: p.entries.map((e, j) => j === i ? { ...e, [field]: value } : e) }))
   const addEntryRow = () =>
-    setEditFields(p => ({ ...p, entries: [...p.entries, { job_number: '', reg_hours: '', ot_hours: '0', description: '' }] }))
+    setEditFields(p => ({ ...p, entries: [...p.entries, { job_number: '', reg_hours: '', ot_hours: '0', per_diem: '', description: '' }] }))
   const removeEntryRow = (i) =>
     setEditFields(p => ({ ...p, entries: p.entries.filter((_, j) => j !== i) }))
 
@@ -593,15 +688,31 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
       .filter(e => e.job_number.trim() || e.description.trim() || e.reg_hours !== '' || e.ot_hours !== '')
       .map(e => ({
         job_number:  e.job_number.trim(),
+        texted_job_number: (e.texted_job_number || '').trim(),
         reg_hours:   Number(e.reg_hours) || 0,
         ot_hours:    Number(e.ot_hours) || 0,
+        per_diem:    e.per_diem === '' || e.per_diem == null ? null : Number(e.per_diem),
         description: e.description.trim(),
       }))
 
+    // Removing every row and saving used to write entries: [] and leave a
+    // submitted day with no jobs on it (Jim's Oct 26, wiped 2026-10-28).
+    // Day-off and stat-pay rows legitimately have none.
+    if (cleaned.length === 0 && !editModal.is_day_off && !editModal.is_stat_grant) {
+      alert('Add at least one job. To get rid of the whole day, close this and use Reject instead.')
+      return
+    }
     if (cleaned.some(e => !e.job_number)) { alert('Every entry needs a job number'); return }
     if (cleaned.some(e => !((e.reg_hours + e.ot_hours) > 0))) { alert('Every entry needs Reg + OT hours greater than 0'); return }
     if (cleaned.some(e => !e.description)) { alert('Every entry needs a note describing what was done'); return }
     if (cleaned.some(e => e.reg_hours < 0 || e.ot_hours < 0)) { alert("Reg and OT hours can't be negative"); return }
+
+    // Per-job per diem split: once any job has a PD amount, every job's amount
+    // counts (blank = 0) and the day's per diem is their total. Never more than
+    // ×1 a day (Jim, 2026-10-01).
+    const isSplit = cleaned.some(e => e.per_diem != null)
+    const splitTotal = Math.round(cleaned.reduce((s, e) => s + (e.per_diem || 0), 0) * 100) / 100
+    if (isSplit && splitTotal > 1) { alert(`Per diem across the jobs adds up to ×${splitTotal} — it can't be more than ×1 for the day.`); return }
 
     // Two entries for the same job in one day is a legitimate, common case
     // (e.g. one task on it in the morning, a different task in the
@@ -620,10 +731,15 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
       if (!ok) return
     }
 
-    const entries = cleaned.map(({ job_number, reg_hours, ot_hours, description }) => {
+    const entries = cleaned.map(({ job_number, texted_job_number, reg_hours, ot_hours, per_diem, description }) => {
       const reg = Math.round(reg_hours * 100) / 100
       const ot  = Math.round(ot_hours * 100) / 100
-      return { job_number, hours: Math.round((reg + ot) * 100) / 100, description, reg_hours: reg, ot_hours: ot, ot_override: true }
+      return {
+        job_number, hours: Math.round((reg + ot) * 100) / 100, description, reg_hours: reg, ot_hours: ot, ot_override: true,
+        per_diem: isSplit ? (per_diem || 0) : null,
+        // Only stored once the job number has actually been changed.
+        ...(texted_job_number && texted_job_number.toUpperCase() !== job_number.toUpperCase() ? { texted_job_number } : {}),
+      }
     })
 
     const supplies = (editFields.supplies || [])
@@ -641,7 +757,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
       stated_time_out:   editFields.stated_time_out || null,
       lunch_minutes:     editFields.lunch_minutes !== '' ? Number(editFields.lunch_minutes) : null,
       per_diem_location: editFields.per_diem_location || null,
-      per_diem:          editFields.per_diem === '' ? null : Number(editFields.per_diem),
+      per_diem:          isSplit ? splitTotal : (editFields.per_diem === '' ? null : Number(editFields.per_diem)),
       entries,
       supplies,
       calculated_time_out: null,
@@ -713,60 +829,6 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div style={{ padding: '1.5rem', maxWidth: 900, margin: '0 auto' }}>
-
-      {/* Test harness — dev builds only, hidden from the client */}
-      {import.meta.env.DEV && (
-      <div style={{ marginBottom: '1.5rem', border: '1px solid #ddd', borderRadius: 8, overflow: 'hidden' }}>
-        <div
-          onClick={() => setTestOpen(p => !p)}
-          style={{ background: '#f5f5f5', padding: '0.6rem 1rem', cursor: 'pointer', fontWeight: 600, display: 'flex', justifyContent: 'space-between' }}
-        >
-          <span>Test SMS Parser</span>
-          <span>{testOpen ? '▲' : '▼'}</span>
-        </div>
-        {testOpen && (
-          <div style={{ padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              <input
-                value={testPhone}
-                onChange={e => setTestPhone(e.target.value)}
-                placeholder="From phone"
-                style={{ width: 180, padding: '0.4rem 0.6rem', border: '1px solid #ccc', borderRadius: 4, fontFamily: 'monospace' }}
-              />
-              <span style={{ color: '#888', fontSize: '0.85rem', lineHeight: '2' }}>→ simulates inbound SMS</span>
-            </div>
-            <textarea
-              value={testMsg}
-              onChange={e => setTestMsg(e.target.value)}
-              placeholder={'Fill in a test message here (format: In 7:30, 4760 6hrs description, lunch 30, no PD)'}
-              rows={3}
-              style={{ padding: '0.5rem', border: '1px solid #ccc', borderRadius: 4, fontFamily: 'monospace', resize: 'vertical' }}
-            />
-            <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
-              <button
-                onClick={sendTest}
-                disabled={testLoading || !testMsg.trim()}
-                style={{
-                  padding: '0.4rem 1.2rem',
-                  background: (testLoading || !testMsg.trim()) ? '#ccc' : '#0066cc',
-                  color: '#fff',
-                  border: 'none',
-                  borderRadius: 4,
-                  cursor: (testLoading || !testMsg.trim()) ? 'default' : 'pointer',
-                }}
-              >
-                {testLoading ? 'Sending…' : (testReply && !testMsg.trim() ? 'Sent ✓' : 'Send')}
-              </button>
-              {testReply && (
-                <div style={{ background: '#e8f4e8', border: '1px solid #9c9', borderRadius: 6, padding: '0.5rem 0.75rem', fontFamily: 'monospace', fontSize: '0.85rem', whiteSpace: 'pre-wrap', flex: 1 }}>
-                  {testReply}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-      )}
 
       {/* Filter + title */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
@@ -841,7 +903,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
         // Same rules approve() enforces, shown up front so it's clear why the
         // Approve button will refuse before she clicks it.
         if (sub.status === 'submitted' || sub.status === 'collecting') {
-          for (const b of approvalBlockers(sub)) flags.push(`⛔ can't approve yet — ${b}`)
+          for (const b of approvalBlockers(sub, jobs)) flags.push(`⛔ can't approve yet — ${b}`)
         }
         if (sub.status === 'collecting' && (sub.pending_questions || []).length > 0) {
           flags.push(`⏳ awaiting reply — ${sub.pending_questions.join(' | ')}`)
@@ -875,7 +937,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                 </span>
                 {sub.is_day_off && (
                   <span style={{ fontSize: '0.75rem', padding: '0.15rem 0.5rem', borderRadius: 10, background: '#fff4d6', color: '#8a6100', fontWeight: 600, border: '1px solid #e6c56b' }}>
-                    🏖️ Day off
+                    🏖️ Day off{dayPerDiem(sub) > 0 ? ` — per diem ×${dayPerDiem(sub)}` : ''}
                   </span>
                 )}
                 {sub.is_stat_grant && (
@@ -905,11 +967,25 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
             {isExpanded && (
               <div style={{ padding: '1rem' }}>
 
+                {/* Closed / mistyped job numbers — the number stays exactly as
+                    the tech gave it so the office can work out the right job. */}
+                {(sub.status === 'submitted' || sub.status === 'collecting') && jobNumberBlockers(sub, jobs).length > 0 && (
+                  <div style={{ background: '#fff0f0', border: '2px solid #c00', borderRadius: 6, padding: '0.75rem 1rem', marginBottom: '0.75rem', color: '#a00' }}>
+                    <div style={{ fontWeight: 700, fontSize: '1rem', marginBottom: '0.3rem' }}>⛔ Wrong job number — can't approve until it's changed</div>
+                    {jobNumberBlockers(sub, jobs).map(b => <div key={b} style={{ fontSize: '0.9rem' }}>• {b}</div>)}
+                  </div>
+                )}
+
                 {/* Time row — day-off requests and stat-pay grants have none of this */}
                 {!sub.is_day_off && !sub.is_stat_grant && (
                   <div style={{ display: 'flex', gap: '1.5rem', marginBottom: '0.75rem', fontSize: '0.9rem', flexWrap: 'wrap' }}>
                     <span><strong>In:</strong> {fmt12(sub.time_in)}</span>
-                    <span><strong>Out:</strong> {fmt12(sub.stated_time_out || sub.calculated_time_out)}</span>
+                    {/* Never show the worked-out finish time as if the tech gave it —
+                        approval needs a real stop time, and a filled-in "Out" made a
+                        blank one look present (Brett, Nov 12–16 2026). */}
+                    {sub.stated_time_out
+                      ? <span><strong>Out:</strong> {fmt12(sub.stated_time_out)}</span>
+                      : <span style={{ color: '#c00', fontWeight: 600 }}><strong>Out:</strong> — not entered{sub.calculated_time_out ? ` (hours work out to ${fmt12(sub.calculated_time_out)})` : ''}</span>}
                     <span><strong>Lunch:</strong> {sub.lunch_minutes != null ? (sub.lunch_minutes === 0 ? 'None' : `${sub.lunch_minutes}min`) : '?'}</span>
                     {sub.delta_minutes != null && Math.abs(sub.delta_minutes) > 0 && (
                       <span style={{ color: Math.abs(sub.delta_minutes) > 15 ? '#c00' : '#888' }}>
@@ -923,7 +999,30 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
 
                 {/* Entries table */}
                 {sub.is_day_off ? (
-                  <div style={{ color: '#8a6100', marginBottom: '0.75rem', fontSize: '0.875rem' }}>🏖️ Requesting this day off — no hours, no job.</div>
+                  <div style={{ color: '#8a6100', marginBottom: '0.75rem', fontSize: '0.875rem' }}>
+                    <div>🏖️ Requesting this day off — no hours, no job.</div>
+                    {/* Per diem on a day off (Jim, 2026-11-17): techs on the road
+                        claim it like a work day; Niki checks/adjusts it here. */}
+                    {sub.per_diem_location && !['none', 'office entry'].includes(sub.per_diem_location.trim().toLowerCase()) && (
+                      <div style={{ marginTop: '0.3rem', color: '#555' }}>Tech claimed per diem: <strong>{sub.per_diem_location}</strong></div>
+                    )}
+                    <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', marginTop: '0.4rem' }}>
+                      <label style={{ color: '#555' }}>Per diem:</label>
+                      {(sub.status === 'submitted' || sub.status === 'collecting') ? (
+                        <select value={String(dayPerDiem(sub))} disabled={acting === sub.id}
+                          onChange={e => saveDayOffPerDiem(sub, Number(e.target.value))}
+                          style={{ padding: '0.3rem 0.5rem', border: '1px solid #ccc', borderRadius: 4, fontSize: '0.85rem' }}>
+                          <option value="0">None</option>
+                          <option value="0.25">×0.25 Quarter</option>
+                          <option value="0.5">×0.5 Half</option>
+                          <option value="0.75">×0.75 Three-Quarter</option>
+                          <option value="1">×1 Standard</option>
+                        </select>
+                      ) : (
+                        <span>{dayPerDiem(sub) > 0 ? `×${dayPerDiem(sub)}` : 'None'}</span>
+                      )}
+                    </div>
+                  </div>
                 ) : sub.is_stat_grant ? (() => {
                   const draft = statHoursDrafts[sub.id] ?? String(sub.entries?.[0]?.hours ?? 8)
                   const dirty = draft !== String(sub.entries?.[0]?.hours ?? 8)
@@ -951,6 +1050,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                         <th style={{ padding: '0.4rem 0.6rem', textAlign: 'left', width: 70 }}>Job #</th>
                         <th style={{ padding: '0.4rem 0.6rem', textAlign: 'right', width: 55 }}>Reg</th>
                         <th style={{ padding: '0.4rem 0.6rem', textAlign: 'right', width: 55 }}>OT</th>
+                        <th style={{ padding: '0.4rem 0.6rem', textAlign: 'right', width: 55, color: '#8B4513' }}>PD</th>
                         <th style={{ padding: '0.4rem 0.6rem', textAlign: 'left' }}>Description</th>
                         <th style={{ padding: '0.4rem 0.6rem', textAlign: 'left', width: 110, color: '#888' }}>Matched</th>
                         <th style={{ padding: '0.4rem 0.6rem', textAlign: 'left', width: 70, color: '#888' }}>Photos</th>
@@ -958,21 +1058,38 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                     </thead>
                     <tbody>
                       {sub.entries.map((e, i) => {
-                        const matchedJob = jobs.find(j => j.job_number.toUpperCase() === (e.job_number || '').toUpperCase())
+                        const pd = entryPerDiems(sub)[i]
+                        const { state: jobState, job: matchedJob } = jobNumberState(e.job_number, jobs)
+                        const pending = sub.status === 'submitted' || sub.status === 'collecting'
                         const reg = e.reg_hours ?? e.hours
                         const ot  = e.ot_hours ?? 0
                         const thisEntryPhotos = matchedJob ? entryPhotos(matchedJob.id, sub.employee_id, sub.work_date) : []
                         const photoCount = thisEntryPhotos.length
                         return (
                           <tr key={i} style={{ borderTop: '1px solid #eee' }}>
-                            <td style={{ padding: '0.4rem 0.6rem', fontWeight: 600 }}>{e.job_number}</td>
+                            <td style={{ padding: '0.4rem 0.6rem', fontWeight: 600 }}>
+                              {e.job_number}
+                              {e.texted_job_number && (
+                                <div style={{ fontSize: '0.7rem', fontWeight: 400, color: '#888' }} title="The job number the tech originally gave, before the office changed it">
+                                  was {e.texted_job_number}
+                                </div>
+                              )}
+                            </td>
                             <td style={{ padding: '0.4rem 0.6rem', textAlign: 'right' }}>{reg}</td>
                             <td style={{ padding: '0.4rem 0.6rem', textAlign: 'right', color: ot > 0 ? '#cc6600' : '#ccc', fontWeight: ot > 0 ? 700 : 400 }}>
                               {ot > 0 ? ot : '—'}
                             </td>
+                            <td style={{ padding: '0.4rem 0.6rem', textAlign: 'right', color: pd > 0 ? '#8B4513' : '#ccc', fontWeight: pd > 0 ? 700 : 400 }}>
+                              {pd > 0 ? `×${pd}` : '—'}
+                            </td>
                             <td style={{ padding: '0.4rem 0.6rem', color: '#333' }}>{e.description}</td>
-                            <td style={{ padding: '0.4rem 0.6rem', fontSize: '0.8rem', color: matchedJob ? '#2a7a2a' : '#c00' }}>
-                              {matchedJob ? `✓ ${matchedJob.description?.substring(0, 25) || '—'}` : '✗ not found'}
+                            <td style={{ padding: '0.4rem 0.6rem', fontSize: '0.8rem', color: jobState === 'open' ? '#2a7a2a' : (jobState === 'closed' && !pending) ? '#888' : '#c00', fontWeight: jobState !== 'open' && pending ? 700 : 400 }}>
+                              {jobState === 'open' && `✓ ${matchedJob.description?.substring(0, 25) || '—'}`}
+                              {jobState === 'closed' && (pending
+                                ? `⛔ CLOSED — ${matchedJob.description?.substring(0, 20) || ''}`
+                                : `✓ ${matchedJob.description?.substring(0, 25) || '—'} (closed)`)}
+                              {jobState === 'unknown' && '✗ no such job'}
+                              {jobState === 'blank' && '✗ no job #'}
                             </td>
                             <td style={{ padding: '0.4rem 0.6rem', fontSize: '0.8rem' }}>
                               {photoCount > 0 ? (
@@ -995,6 +1112,9 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                           </td>
                           <td style={{ padding: '0.3rem 0.6rem', textAlign: 'right', color: '#cc6600' }}>
                             {sub.entries.reduce((s, e) => s + (e.ot_hours ?? 0), 0) || '—'}
+                          </td>
+                          <td style={{ padding: '0.3rem 0.6rem', textAlign: 'right', color: '#8B4513' }}>
+                            {(() => { const t = entryPerDiems(sub).reduce((a, b) => a + b, 0); return t > 0 ? `×${t}` : '—' })()}
                           </td>
                           <td colSpan={3} />
                         </tr>
@@ -1025,14 +1145,18 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                     </thead>
                     <tbody>
                       {sub.supplies.map((s, i) => {
-                        const matchedJob = jobs.find(j => j.job_number.toUpperCase() === (s.job_number || '').toUpperCase())
+                        const { state: jobState } = jobNumberState(s.job_number, jobs)
+                        const pending = sub.status === 'submitted' || sub.status === 'collecting'
                         return (
                           <tr key={i} style={{ borderTop: '1px solid #eee' }}>
                             <td style={{ padding: '0.4rem 0.6rem', fontWeight: 600 }}>{s.supply_name}</td>
                             <td style={{ padding: '0.4rem 0.6rem', textAlign: 'right' }}>{s.quantity}</td>
                             <td style={{ padding: '0.4rem 0.6rem' }}>{s.job_number || '—'}</td>
-                            <td style={{ padding: '0.4rem 0.6rem', fontSize: '0.8rem', color: matchedJob ? '#2a7a2a' : '#c00' }}>
-                              {matchedJob ? '✓' : '✗ not found'}
+                            <td style={{ padding: '0.4rem 0.6rem', fontSize: '0.8rem', color: jobState === 'open' ? '#2a7a2a' : jobState === 'blank' || (jobState === 'closed' && !pending) ? '#888' : '#c00', fontWeight: jobState !== 'open' && jobState !== 'blank' && pending ? 700 : 400 }}>
+                              {jobState === 'open' && '✓'}
+                              {jobState === 'closed' && (pending ? '⛔ CLOSED' : '✓ (closed)')}
+                              {jobState === 'unknown' && '✗ no such job'}
+                              {jobState === 'blank' && '—'}
                             </td>
                           </tr>
                         )
@@ -1079,7 +1203,8 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                                   style={{ ...inp, padding: '0.3rem 0.2rem' }}
                                 >
                                   <option value="">—</option>
-                                  {jobs.map(j => <option key={j.id} value={j.id}>{j.job_number}</option>)}
+                                  {/* Closed jobs only as the current value — never as a new pick. */}
+                                  {jobs.filter(j => j.status !== 'closed' || j.id === (edit.job_id ?? s.job_id)).map(j => <option key={j.id} value={j.id}>{j.job_number}{j.status === 'closed' ? ' (closed)' : ''}</option>)}
                                 </select>
                               </td>
                               <td style={{ padding: '0.35rem 0.6rem' }}>
@@ -1325,16 +1450,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
         )
       })()}
 
-      {photoLightbox && (
-        <div
-          onClick={() => setPhotoLightbox(null)}
-          style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 1300, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', cursor: 'zoom-out' }}
-        >
-          <div onClick={e => e.stopPropagation()} style={{ maxWidth: '100%', maxHeight: '100%' }}>
-            <MediaViewer src={gearPhotoUrl(photoLightbox.storage_path)} alt="" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 4 }} />
-          </div>
-        </div>
-      )}
+      {photoLightbox && <PhotoLightbox photo={photoLightbox} onClose={() => setPhotoLightbox(null)} zIndex={1300} />}
 
       {/* Edit modal */}
       {editModal && (
@@ -1377,6 +1493,11 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                     overrides are x0.25/x0.5/x0.75. None/x1 stay selectable
                     here too, to let her correct a bad auto-read. */}
                 <label style={lbl}>Per Diem Amount</label>
+                {editFields.entries.some(e => e.per_diem !== '' && e.per_diem != null) ? (
+                  <div style={{ ...inp, background: '#f5f5f5', color: '#8B4513', fontWeight: 600 }}>
+                    ×{Math.round(editFields.entries.reduce((s, e) => s + (Number(e.per_diem) || 0), 0) * 100) / 100} split across jobs
+                  </div>
+                ) : (
                 <select value={editFields.per_diem} onChange={e => setEditFields(p => ({ ...p, per_diem: e.target.value }))} style={inp}>
                   <option value="">Auto (from location)</option>
                   <option value="0">None</option>
@@ -1385,6 +1506,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                   <option value="0.75">×0.75 Three-Quarter</option>
                   <option value="1">×1 Standard</option>
                 </select>
+                )}
               </div>
             </div>
 
@@ -1395,13 +1517,15 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                   <th style={{ fontWeight: 600, paddingBottom: 2, width: 90 }}>Job #</th>
                   <th style={{ fontWeight: 600, paddingBottom: 2, width: 65 }}>Reg</th>
                   <th style={{ fontWeight: 600, paddingBottom: 2, width: 65 }}>OT</th>
+                  <th style={{ fontWeight: 600, paddingBottom: 2, width: 70 }} title="Split the day's per diem across jobs. Leave all blank to use the Per Diem Amount above.">PD</th>
                   <th style={{ fontWeight: 600, paddingBottom: 2 }}>Description</th>
                   <th style={{ width: 30 }} />
                 </tr>
               </thead>
               <tbody>
                 {editFields.entries.map((e, i) => {
-                  const matched = jobs.some(j => j.job_number.toUpperCase() === e.job_number.trim().toUpperCase())
+                  const { state: jobState } = jobNumberState(e.job_number, jobs)
+                  const matched = jobState === 'open'
                   return (
                     <tr key={i}>
                       <td style={{ padding: '0.15rem 0.25rem 0.15rem 0' }}>
@@ -1411,6 +1535,11 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                           placeholder="Fill in job number"
                           style={{ ...inp, borderColor: e.job_number.trim() && !matched ? '#e08080' : '#ccc' }}
                         />
+                        {jobState === 'closed' && <div style={{ fontSize: '0.7rem', color: '#c00', fontWeight: 700 }}>closed</div>}
+                        {jobState === 'unknown' && <div style={{ fontSize: '0.7rem', color: '#c00', fontWeight: 700 }}>no such job</div>}
+                        {e.texted_job_number && e.texted_job_number.toUpperCase() !== e.job_number.trim().toUpperCase() && (
+                          <div style={{ fontSize: '0.7rem', color: '#888' }}>was {e.texted_job_number}</div>
+                        )}
                       </td>
                       <td style={{ padding: '0.15rem 0.25rem 0.15rem 0' }}>
                         <input
@@ -1427,6 +1556,16 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
                           onChange={ev => setEntryField(i, 'ot_hours', ev.target.value)}
                           style={inp}
                         />
+                      </td>
+                      <td style={{ padding: '0.15rem 0.25rem 0.15rem 0' }}>
+                        <select value={e.per_diem ?? ''} onChange={ev => setEntryField(i, 'per_diem', ev.target.value)} style={{ ...inp, padding: '0.35rem 0.2rem' }}>
+                          <option value="">—</option>
+                          <option value="0">0</option>
+                          <option value="0.25">.25</option>
+                          <option value="0.5">.5</option>
+                          <option value="0.75">.75</option>
+                          <option value="1">1</option>
+                        </select>
                       </td>
                       <td style={{ padding: '0.15rem 0.25rem 0.15rem 0' }}>
                         <textarea
@@ -1453,13 +1592,14 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
               onClick={addEntryRow}
               style={{ marginTop: '0.35rem', padding: '0.25rem 0.7rem', background: '#f5f5f5', border: '1px solid #ccc', borderRadius: 4, cursor: 'pointer', fontSize: '0.8rem' }}
             >+ Add job</button>
-            {editFields.entries.some(e => e.job_number.trim() && !jobs.some(j => j.job_number.toUpperCase() === e.job_number.trim().toUpperCase())) && (
+            {editFields.entries.some(e => e.job_number.trim() && jobNumberState(e.job_number, jobs).state !== 'open') && (
               <div style={{ fontSize: '0.75rem', color: '#c00', marginTop: '0.3rem' }}>
-                Red job numbers don't match any open job — they'll save, but won't link to a job record.
+                Red job numbers are closed or don't exist — they'll save, but the day can't be approved until they're changed to an open job.
               </div>
             )}
             <div style={{ fontSize: '0.75rem', color: '#888', marginTop: '0.3rem' }}>
               Reg and OT are exactly what's typed above — out-time is still recalculated automatically on save.
+              {' '}PD: leave blank to put the day's per diem on the first job, or set an amount on each job to split it (max ×1 total).
             </div>
 
             <label style={lbl}>Supplies Used</label>
@@ -1474,7 +1614,7 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
               </thead>
               <tbody>
                 {(editFields.supplies || []).map((s, i) => {
-                  const matched = jobs.some(j => j.job_number.toUpperCase() === s.job_number.trim().toUpperCase())
+                  const matched = jobNumberState(s.job_number, jobs).state === 'open'
                   const entryJobNumbers = [...new Set(
                     editFields.entries.map(e => e.job_number.trim()).filter(Boolean)
                   )]
@@ -1527,6 +1667,50 @@ export default function SmsReview({ onApproved, initialFilter = 'submitted' } = 
               onClick={addSupplyRow}
               style={{ marginTop: '0.35rem', padding: '0.25rem 0.7rem', background: '#f5f5f5', border: '1px solid #ccc', borderRadius: 4, cursor: 'pointer', fontSize: '0.8rem' }}
             >+ Add supply</button>
+
+            {(() => {
+              const subJobs = savedSubJobs(editModal)
+              const dayPhotos = editModal.employee_id && editModal.work_date
+                ? subJobs.flatMap(j => entryPhotos(j.id, editModal.employee_id, editModal.work_date).map(p => ({ ...p, _job: j.job_number })))
+                    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+                : []
+              return (
+                <div style={{ marginTop: '1rem' }}>
+                  <label style={lbl}>Photos {dayPhotos.length > 0 && <span style={{ fontWeight: 400, color: '#888' }}>({dayPhotos.length})</span>}</label>
+                  {dayPhotos.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.5rem' }}>
+                      {dayPhotos.map(p => (
+                        <div key={p.id} title={`Job ${p._job} — click to open`} onClick={() => setPhotoLightbox(p)}
+                          style={{ width: 64, height: 64, borderRadius: 4, overflow: 'hidden', border: '1px solid #ddd', cursor: 'pointer', background: '#f4f4f4' }}>
+                          <MediaThumb src={gearPhotoUrl(p.thumb_path || p.storage_path)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                    {subJobs.length > 1 && (
+                      <select value={editPhotoJob} onChange={e => setEditPhotoJob(e.target.value)} disabled={!!editPhotoStatus}
+                        style={{ ...inp, width: 'auto', marginBottom: 0 }}>
+                        <option value="">— pick job —</option>
+                        {subJobs.map(j => <option key={j.id} value={j.id}>Job {j.job_number}</option>)}
+                      </select>
+                    )}
+                    <label style={{ display: 'inline-block', position: 'relative', overflow: 'hidden', padding: '0.35rem 0.8rem', background: '#f5f5f5', border: '1px solid #ccc', borderRadius: 4, fontSize: '0.85rem',
+                      cursor: editPhotoStatus || (subJobs.length > 1 && !editPhotoJob) ? 'default' : 'pointer', opacity: editPhotoStatus || (subJobs.length > 1 && !editPhotoJob) ? 0.6 : 1 }}>
+                      {editPhotoStatus || '+ Add photos'}
+                      <input type="file" accept="image/*,video/*" multiple disabled={!!editPhotoStatus || (subJobs.length > 1 && !editPhotoJob)}
+                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0, cursor: 'inherit' }}
+                        onChange={ev => { const fs = [...(ev.target.files || [])]; ev.target.value = ''; if (fs.length) uploadEditPhotos(fs) }} />
+                    </label>
+                  </div>
+                  <div style={{ fontSize: '0.78rem', color: '#888', marginTop: '0.3rem' }}>
+                    For photos sent another way (e.g. emailed). They save straight away under {employeeName(editModal.employee_id) || 'this employee'}, {editModal.work_date}
+                    {subJobs.length === 1 ? `, job ${subJobs[0].job_number}` : subJobs.length === 0 ? ' (no job yet — they\'ll wait in Gear Photos for one)' : ''} — Save/Cancel don't affect them.
+                  </div>
+                  {editPhotoError && <div style={{ fontSize: '0.85rem', color: '#c0392b', marginTop: '0.3rem' }}>{editPhotoError}</div>}
+                </div>
+              )
+            })()}
 
             <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem' }}>
               <button onClick={saveEdit} style={{ padding: '0.4rem 1.2rem', background: '#0066cc', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer' }}>Save</button>

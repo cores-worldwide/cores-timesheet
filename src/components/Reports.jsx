@@ -1,12 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { supabase } from '../supabaseClient'
 import MultiSelectDropdown from './MultiSelectDropdown'
 import { computeOTMap } from '../utils/otCalc'
 import { fmtHours } from '../utils/format'
 import MediaThumb from './MediaThumb'
-import MediaViewer, { DownloadButton } from './MediaViewer'
+import { DownloadButton } from './MediaViewer'
+import PhotoLightbox from './PhotoLightbox'
 import { getAdminName } from './PasswordGate'
+import { fetchAll } from '../utils/fetchAll'
+import JobFiles from './JobFiles'
 
 const card = { padding: '1.25rem', background: '#fff', borderRadius: '6px', border: '1px solid #e0e0e0', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }
 const badge = (s) => ({ padding: '0.2rem 0.6rem', borderRadius: '12px', fontSize: '0.8rem', fontWeight: 600, background: s === 'open' ? '#e6f4ea' : '#f0f0f0', color: s === 'open' ? '#2d6a38' : '#666' })
@@ -53,8 +56,12 @@ export default function Reports() {
   const [gearPhotos, setGearPhotos] = useState([])
   const [photoGroup, setPhotoGroup] = useState(null)
   const [photoLightbox, setPhotoLightbox] = useState(null)
+  // 'job' | 'range' | false — which summary button is busy
   const [summarizing, setSummarizing] = useState(false)
   const [summarizeError, setSummarizeError] = useState('')
+  // Date-range summary for the job being viewed: { jobId, from, to, text }.
+  // Generated on demand and never saved, so it can't overwrite the whole-job one.
+  const [rangeSummary, setRangeSummary] = useState(null)
 
   // Navigation
   const [activeTab, setActiveTab] = useState('jobs')
@@ -145,6 +152,24 @@ export default function Reports() {
 
   useEffect(() => { loadAll() }, [])
 
+  // Deep link from the Search tab: /reports?job=<id> opens that job's report
+  // with "All time" and any status, so an old or closed job isn't filtered
+  // down to nothing by the default "this pay week, open jobs" view.
+  const [searchParams] = useSearchParams()
+  const deepLinkJobId = searchParams.get('job')
+  const deepLinkDone = useRef(null)
+  useEffect(() => {
+    if (!deepLinkJobId || loading || deepLinkDone.current === deepLinkJobId) return
+    const job = jobs.find(j => j.id === deepLinkJobId)
+    if (!job) return
+    deepLinkDone.current = deepLinkJobId
+    applyPreset('all')
+    setJobStatus('all')
+    setNavHistory([])
+    setSelectedEmployee(null)
+    setSelectedJob(job)
+  }, [deepLinkJobId, loading, jobs])
+
   // Default the By Employee tab's filter — pre-populate with everyone so
   // "Clear" unambiguously means "show no one" instead of overloading an empty
   // selection to mean "no filter, show everyone".
@@ -162,15 +187,15 @@ export default function Reports() {
       supabase.schema('Cores').from('customers').select('*').order('name'),
       supabase.schema('Cores').from('vessels').select('*').order('name'),
       supabase.schema('Cores').from('employees').select('*').order('name'),
-      supabase.schema('Cores').from('timesheet_entries').select('*, employees(id, name), jobs(id, job_number, description, status, customers(name), vessels(name))').order('work_date', { ascending: false }),
+      fetchAll(() => supabase.schema('Cores').from('timesheet_entries').select('*, employees(id, name), jobs(id, job_number, description, status, customers(name), vessels(name))').order('work_date', { ascending: false })),
       supabase.schema('Cores').from('payroll_config').select('key, value'),
       supabase.schema('Cores').from('stat_holidays').select('holiday_date'),
       // Excludes still-drafting GearPhotos supply lines (applied_at null) —
       // they're not real until she taps Apply to Timesheet on that photo.
-      supabase.schema('Cores').from('job_supplies').select('*, employees(id, name)').not('applied_at', 'is', null).order('work_date', { ascending: false }),
-      supabase.schema('Cores').from('gear_photos').select('id, job_id, storage_path, thumb_path, employee_id, work_date, created_at').not('job_id', 'is', null),
+      fetchAll(() => supabase.schema('Cores').from('job_supplies').select('*, employees(id, name)').not('applied_at', 'is', null).order('work_date', { ascending: false })),
+      fetchAll(() => supabase.schema('Cores').from('gear_photos').select('id, job_id, storage_path, thumb_path, employee_id, work_date, created_at').not('job_id', 'is', null)),
       supabase.schema('Cores').from('sms_submissions').select('id', { count: 'exact', head: true }).in('status', ['submitted', 'collecting']),
-      supabase.schema('Cores').from('daily_summary_posted').select('employee_id, work_date, posted_at, posted_by'),
+      fetchAll(() => supabase.schema('Cores').from('daily_summary_posted').select('employee_id, work_date, posted_at, posted_by')),
     ])
     setJobs(jobsRes.data || [])
     setCustomers(custRes.data || [])
@@ -342,7 +367,7 @@ export default function Reports() {
   // called on demand rather than automatically so opening a job's report never
   // surprises with an API-call delay unless the summary is actually missing/stale.
   async function summarizeJob(jobId) {
-    setSummarizing(true); setSummarizeError('')
+    setSummarizing('job'); setSummarizeError('')
     try {
       const res = await fetch(FUNCTION_URL, {
         method: 'POST',
@@ -353,6 +378,25 @@ export default function Reports() {
       if (!data.ok) { setSummarizeError(data.error || 'Summarize failed'); return }
       setJobs(prev => prev.map(j => j.id === jobId ? { ...j, work_summary: data.summary, work_summary_entry_count: data.entry_count } : j))
       if (selectedJob?.id === jobId) setSelectedJob(j => ({ ...j, work_summary: data.summary, work_summary_entry_count: data.entry_count }))
+    } catch (e) {
+      setSummarizeError(e.message)
+    } finally {
+      setSummarizing(false)
+    }
+  }
+
+  // Summary of only the entries inside the page's date filter — shown, not saved.
+  async function summarizeJobRange(jobId, from, to) {
+    setSummarizing('range'); setSummarizeError('')
+    try {
+      const res = await fetch(FUNCTION_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${ANON_KEY}` },
+        body: JSON.stringify({ action: 'summarize_job', job_id: jobId, date_from: from || undefined, date_to: to || undefined }),
+      })
+      const data = await res.json()
+      if (!data.ok) { setSummarizeError(data.error || 'Summarize failed'); return }
+      setRangeSummary({ jobId, from, to, text: data.summary })
     } catch (e) {
       setSummarizeError(e.message)
     } finally {
@@ -372,6 +416,8 @@ export default function Reports() {
     setSelectedEmployee(emp)
   }
   function goBack() {
+    // Opened straight from the Search tab: Back returns to the results
+    if (!navHistory.length && deepLinkJobId && selectedJob?.id === deepLinkJobId) { navigate(-1); return }
     if (!navHistory.length) return
     const prev = navHistory[navHistory.length - 1]
     setNavHistory(h => h.slice(0, -1))
@@ -388,7 +434,7 @@ export default function Reports() {
   }
 
   function backLabel() {
-    if (!navHistory.length) return '← Back'
+    if (!navHistory.length) return deepLinkJobId && selectedJob?.id === deepLinkJobId ? '← Search results' : '← Back'
     const prev = navHistory[navHistory.length - 1]
     if (prev.selectedJob) return `← ${prev.selectedJob.job_number}`
     if (prev.selectedEmployee) return `← ${prev.selectedEmployee.name}`
@@ -435,6 +481,21 @@ export default function Reports() {
         ].join(','))
       })
     downloadCSV(rows, filename)
+  }
+
+  // Job report "Full Work Log" table as-is: one row per entry, photo count
+  // scoped to that employee/day/job (same as the table).
+  function exportWorkLog(job, jobEntriesToExport) {
+    const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const rows = ['Date,Employee,Hours,Description,Photos']
+    ;[...jobEntriesToExport]
+      .sort((a, b) => a.work_date.localeCompare(b.work_date) || (a.sort_order ?? 1) - (b.sort_order ?? 1))
+      .forEach(e => {
+        const photoCount = gearPhotos.filter(p =>
+          p.job_id === job.id && p.employee_id === e.employee_id && p.work_date === e.work_date).length
+        rows.push([e.work_date, q(e.employees?.name), fmtHours(e.hours), q(e.description), photoCount].join(','))
+      })
+    downloadCSV(rows, `${job.job_number}-work-log-${dateFileSuffix}.csv`)
   }
 
   const exportBtn = (entriesToExport, title, filename) => (
@@ -599,6 +660,47 @@ export default function Reports() {
     }}>{label}</button>
   )
 
+  // Photo pop-ups, rendered by every view below (job, employee and the tabs)
+  // so a 📷 link opens wherever it appears.
+  const photoModals = (
+    <>
+      {photoGroup && (() => {
+        const groupPhotos = photoGroup.photos
+        return (
+          <div
+            onClick={() => setPhotoGroup(null)}
+            style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem' }}
+          >
+            <div onClick={e => e.stopPropagation()} style={{ ...card, width: '100%', maxWidth: 700, maxHeight: '80vh', overflowY: 'auto' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+                <h3 style={{ margin: 0 }}>{photoGroup.title} — {groupPhotos.length} photo{groupPhotos.length === 1 ? '' : 's'}</h3>
+                <button onClick={() => setPhotoGroup(null)} style={{ border: 'none', background: 'transparent', fontSize: '1.2rem', cursor: 'pointer', color: '#888' }}>✕</button>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: '0.75rem' }}>
+                {groupPhotos.map(p => (
+                  <div key={p.id} style={{ borderRadius: 6, overflow: 'hidden', border: '1px solid #eee' }}>
+                    <div
+                      onClick={() => setPhotoLightbox(p)}
+                      style={{ aspectRatio: '4 / 3', background: '#f0f0f0', cursor: 'pointer', overflow: 'hidden', position: 'relative' }}
+                    >
+                      <MediaThumb src={gearPhotoUrl(p.thumb_path || p.storage_path)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                      <DownloadButton src={gearPhotoUrl(p.storage_path)} />
+                    </div>
+                    <div style={{ padding: '0.35rem 0.5rem', fontSize: '0.75rem', color: '#888' }}>
+                      {jobsById[p.job_id]?.job_number ? `${jobsById[p.job_id].job_number} · ` : ''}{employees.find(e => e.id === p.employee_id)?.name || 'Unknown'} · {new Date(p.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {photoLightbox && <PhotoLightbox photo={photoLightbox} onClose={() => setPhotoLightbox(null)} zIndex={1100} />}
+    </>
+  )
+
   if (loading) return <div style={{ padding: '3rem', textAlign: 'center', color: '#888' }}>Loading reports...</div>
 
   // ── Job Detail ──
@@ -640,32 +742,70 @@ export default function Reports() {
           // Normalize whatever line-break style Claude used: blank lines separate
           // paragraphs, any single newline within a paragraph collapses to a space
           // (prose shouldn't have hard breaks mid-paragraph).
-          const summaryParagraphs = (job.work_summary || '')
+          const toParagraphs = (text) => (text || '')
             .split(/\n\s*\n/)
             .map(p => p.replace(/\s+/g, ' ').trim())
             .filter(Boolean)
+          // Paragraphs starting with ⏸ are break markers the summarizer adds
+          // between work periods separated by a week or more.
+          const renderParagraphs = (paras) => paras.map((p, i) => p.startsWith('⏸') ? (
+            <p key={i} style={{ margin: '0.75rem 0 0', fontSize: '0.85rem', fontStyle: 'italic', color: '#888', borderLeft: '3px solid #ddd', paddingLeft: '0.6rem' }}>{p}</p>
+          ) : (
+            <p key={i} style={{ margin: i === 0 ? '0 0 0.75rem' : '0.75rem 0 0', lineHeight: 1.6, color: '#333' }}>{p}</p>
+          ))
+          const summaryParagraphs = toParagraphs(job.work_summary)
+
+          // Date-range summary: only offered when the page is filtered to some dates
+          // and this job has entries in them. Shown only while the filter still
+          // matches the dates it was generated for.
+          const rangeActive = Boolean(dateFrom || dateTo)
+          const rangeEntryCount = rangeActive ? entries.filter(e => e.job_id === job.id
+            && (!dateFrom || e.work_date >= dateFrom) && (!dateTo || e.work_date <= dateTo)).length : 0
+          const fmtDay = (ymd) => new Date(ymd + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+          const rangeText = dateFrom && dateTo ? `${fmtDay(dateFrom)} – ${fmtDay(dateTo)}`
+            : dateFrom ? `from ${fmtDay(dateFrom)}` : dateTo ? `up to ${fmtDay(dateTo)}` : ''
+          const shownRange = rangeSummary && rangeSummary.jobId === job.id
+            && rangeSummary.from === dateFrom && rangeSummary.to === dateTo ? rangeSummary : null
+          const btn = (busy) => ({ padding: '0.3rem 0.7rem', border: '1px solid #ccc', borderRadius: 4, background: '#fff', cursor: busy ? 'default' : 'pointer', fontSize: '0.8rem', color: '#555' })
           return (
             <>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <h4 style={{ color: '#555', margin: 0 }}>What Was Done</h4>
-                {jobTotalEntryCount > 0 && (
-                  <button onClick={() => summarizeJob(job.id)} disabled={summarizing}
-                    style={{ padding: '0.3rem 0.7rem', border: '1px solid #ccc', borderRadius: 4, background: '#fff', cursor: summarizing ? 'default' : 'pointer', fontSize: '0.8rem', color: '#555' }}>
-                    {summarizing ? 'Summarizing…' : summaryParagraphs.length > 0 ? '🔄 Refresh summary' : '✨ Generate summary'}
-                  </button>
-                )}
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  {rangeActive && rangeEntryCount > 0 && (
+                    <button onClick={() => summarizeJobRange(job.id, dateFrom, dateTo)} disabled={!!summarizing} style={btn(summarizing)}>
+                      {summarizing === 'range' ? 'Summarizing…' : `📅 Summarize ${rangeText} only`}
+                    </button>
+                  )}
+                  {jobTotalEntryCount > 0 && (
+                    <button onClick={() => summarizeJob(job.id)} disabled={!!summarizing} style={btn(summarizing)}>
+                      {summarizing === 'job' ? 'Summarizing…' : summaryParagraphs.length > 0
+                        ? (rangeActive ? '🔄 Refresh whole-job summary' : '🔄 Refresh summary')
+                        : '✨ Generate summary'}
+                    </button>
+                  )}
+                </div>
               </div>
               {summarizeError && <div style={{ color: '#c00', fontSize: '0.85rem', marginBottom: '0.5rem' }}>{summarizeError}</div>}
+              {shownRange && (
+                <div style={{ ...card, margin: '0 0 1rem', borderLeft: '4px solid #4a7fd4' }}>
+                  <div style={{ fontSize: '0.78rem', color: '#4a7fd4', fontWeight: 600, marginBottom: '0.75rem' }}>
+                    📅 {rangeText} only — work outside these dates is left out
+                  </div>
+                  {renderParagraphs(toParagraphs(shownRange.text))}
+                </div>
+              )}
               {summaryParagraphs.length > 0 ? (
                 <div style={{ ...card, margin: '0 0 2rem' }}>
+                  {rangeActive && (
+                    <div style={{ fontSize: '0.78rem', color: '#888', fontWeight: 600, marginBottom: '0.75rem' }}>Whole job — all dates</div>
+                  )}
                   {isStale && (
                     <div style={{ fontSize: '0.78rem', color: '#a06b00', marginBottom: '0.75rem' }}>
                       ⚠️ New work logged since this summary — click Refresh to update.
                     </div>
                   )}
-                  {summaryParagraphs.map((p, i) => (
-                    <p key={i} style={{ margin: i === 0 ? '0 0 0.75rem' : '0.75rem 0 0', lineHeight: 1.6, color: '#333' }}>{p}</p>
-                  ))}
+                  {renderParagraphs(summaryParagraphs)}
                 </div>
               ) : (
                 <div style={{ color: '#999', fontSize: '0.9rem', marginBottom: '2rem' }}>
@@ -695,6 +835,8 @@ export default function Reports() {
             ))}
           </tbody>
         </table>
+
+        <JobFiles job={job} />
 
         <h4 style={{ color: '#555', marginBottom: '0.75rem' }}>Supplies Used</h4>
         {jobSupplies.length > 0 ? (
@@ -726,6 +868,7 @@ export default function Reports() {
           <div style={{ color: '#999', fontSize: '0.9rem', marginBottom: '2rem' }}>No supplies recorded</div>
         )}
 
+
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '1rem', marginBottom: '2rem' }}>
           {[
             { label: 'Total Hours', value: fmtHours(totalJobHours) },
@@ -739,7 +882,13 @@ export default function Reports() {
           ))}
         </div>
 
-        <h4 style={{ color: '#555', marginBottom: '0.75rem' }}>Full Work Log</h4>
+        <div style={{ display: 'flex', alignItems: 'center', marginBottom: '0.75rem' }}>
+          <h4 style={{ color: '#555', margin: 0 }}>Full Work Log</h4>
+          <button onClick={() => exportWorkLog(job, jobEntries)}
+            style={{ marginLeft: 'auto', padding: '0.3rem 0.7rem', border: '1px solid #2d6a38', borderRadius: 4, background: '#fff', color: '#2d6a38', cursor: 'pointer', fontSize: '0.8rem' }}>
+            Export Work Log CSV
+          </button>
+        </div>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead>
             <tr style={{ background: '#f5f5f5', borderBottom: '2px solid #ddd' }}>
@@ -779,6 +928,7 @@ export default function Reports() {
             })}
           </tbody>
         </table>
+        {photoModals}
       </div>
     )
   }
@@ -846,6 +996,7 @@ export default function Reports() {
             </div>
           )
         })}
+        {photoModals}
       </div>
     )
   }
@@ -1294,49 +1445,7 @@ export default function Reports() {
         </div>
       )}
 
-      {photoGroup && (() => {
-        const groupPhotos = photoGroup.photos
-        return (
-          <div
-            onClick={() => setPhotoGroup(null)}
-            style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem' }}
-          >
-            <div onClick={e => e.stopPropagation()} style={{ ...card, width: '100%', maxWidth: 700, maxHeight: '80vh', overflowY: 'auto' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-                <h3 style={{ margin: 0 }}>{photoGroup.title} — {groupPhotos.length} photo{groupPhotos.length === 1 ? '' : 's'}</h3>
-                <button onClick={() => setPhotoGroup(null)} style={{ border: 'none', background: 'transparent', fontSize: '1.2rem', cursor: 'pointer', color: '#888' }}>✕</button>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: '0.75rem' }}>
-                {groupPhotos.map(p => (
-                  <div key={p.id} style={{ borderRadius: 6, overflow: 'hidden', border: '1px solid #eee' }}>
-                    <div
-                      onClick={() => setPhotoLightbox(p)}
-                      style={{ aspectRatio: '4 / 3', background: '#f0f0f0', cursor: 'pointer', overflow: 'hidden', position: 'relative' }}
-                    >
-                      <MediaThumb src={gearPhotoUrl(p.thumb_path || p.storage_path)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                      <DownloadButton src={gearPhotoUrl(p.storage_path)} />
-                    </div>
-                    <div style={{ padding: '0.35rem 0.5rem', fontSize: '0.75rem', color: '#888' }}>
-                      {jobsById[p.job_id]?.job_number ? `${jobsById[p.job_id].job_number} · ` : ''}{employees.find(e => e.id === p.employee_id)?.name || 'Unknown'} · {new Date(p.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        )
-      })()}
-
-      {photoLightbox && (
-        <div
-          onClick={() => setPhotoLightbox(null)}
-          style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 1100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', cursor: 'zoom-out' }}
-        >
-          <div onClick={e => e.stopPropagation()} style={{ maxWidth: '100%', maxHeight: '100%' }}>
-            <MediaViewer src={gearPhotoUrl(photoLightbox.storage_path)} alt="" style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 4 }} />
-          </div>
-        </div>
-      )}
+      {photoModals}
 
     </div>
   )

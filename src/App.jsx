@@ -2,6 +2,7 @@ import React from 'react'
 import { HashRouter, Routes, Route } from 'react-router-dom'
 import AdminApp from './AdminApp'
 import EmployeeApp from './employee/EmployeeApp'
+import DevBanner from './components/DevBanner'
 import UpdateBanner from './components/UpdateBanner'
 import './App.css'
 
@@ -11,6 +12,7 @@ import './App.css'
 function App() {
   return (
     <HashRouter>
+      <DevBanner />
       <Routes>
         <Route path="/my/*" element={<EmployeeApp />} />
         <Route path="/*" element={<AdminApp />} />

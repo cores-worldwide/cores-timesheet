@@ -2,11 +2,13 @@ import React, { useState, useEffect, useCallback } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { supabase } from '../supabaseClient'
 import MediaThumb from './MediaThumb'
-import MediaViewer from './MediaViewer'
+import PhotoLightbox from './PhotoLightbox'
 import { getAdminName } from './PasswordGate'
 import JobPicker from '../employee/JobPicker'
 import PersonPicker from './PersonPicker'
 import { looksLikeSameSupply } from '../utils/supplyMatch'
+import { fetchAll } from '../utils/fetchAll'
+import { deleteGearPhoto } from '../utils/media'
 
 const publicUrl = (path) => supabase.storage.from('gear-photos').getPublicUrl(path).data.publicUrl
 
@@ -82,22 +84,22 @@ export default function GearPhotos() {
     // A deep link to a specific (possibly old) photo always needs its target
     // to actually be in range, so it opts out of the recent-days bound.
     const unbounded = showAllTime || !!highlightPhotoId
-    let photosQuery = supabase.schema('Cores').from('gear_photos').select('*').order('created_at', { ascending: false })
-    if (!unbounded) {
+    const photosQuery = () => {
+      const q = supabase.schema('Cores').from('gear_photos').select('*').order('created_at', { ascending: false })
       // Anything still needing a ship/job stays in no matter how old — that
       // list is the office's triage queue, and an unresolved photo quietly
       // aging out of it would cost more than the bytes it saves.
-      photosQuery = photosQuery.or(`created_at.gte.${recentCutoffYMD()},pending_context.eq.true`)
+      return unbounded ? q : q.or(`created_at.gte.${recentCutoffYMD()},pending_context.eq.true`)
     }
     const [{ data: p }, { data: j }, { data: emps }, { data: logged }, { data: entries }, { data: pending }] = await Promise.all([
-      photosQuery,
+      fetchAll(photosQuery),
       // Include closed jobs: a photo can legitimately be tagged to a job that's
       // since closed, and excluding them silently nulled out job_id (photo vanished
       // from every report with no error).
       supabase.schema('Cores').from('jobs').select('id, job_number, description, status, vessels(name)'),
-      supabase.schema('Cores').from('employees').select('id, name'),
-      supabase.schema('Cores').from('job_supplies').select('id, source_photo_id, supply_name, quantity, applied_at, applied_by, billed_at').not('source_photo_id', 'is', null),
-      supabase.schema('Cores').from('timesheet_entries').select('employee_id, work_date'),
+      supabase.schema('Cores').from('employees').select('id, name, active'),
+      fetchAll(() => supabase.schema('Cores').from('job_supplies').select('id, source_photo_id, supply_name, quantity, applied_at, applied_by, billed_at').not('source_photo_id', 'is', null)),
+      fetchAll(() => supabase.schema('Cores').from('timesheet_entries').select('employee_id, work_date')),
       supabase.schema('Cores').from('sms_submissions').select('employee_id, work_date').in('status', ['submitted', 'collecting']),
     ])
     setPhotos(p || [])
@@ -256,7 +258,25 @@ export default function GearPhotos() {
   // like the just-deleted entry never actually left. "+ Add line" already
   // prefills from the note (see the button below), so nothing is lost by
   // requiring that explicit click instead of guessing.
-  const linesForPhoto = (photo) => newLines[photo.id] ?? []
+  //
+  // The one exception is suggested_supplies: consumables the SMS bot read on
+  // the photo that aren't in supply_items (added 2026-09-30). Those are stored
+  // on the photo itself and cleared the moment she saves or removes them, so
+  // they can't come back the way the old note-based default did.
+  const suggestedLinesFor = (photo) => (photo.suggested_supplies || []).map((sg, i) => ({
+    key: `s${i}`, supply_name: sg.supply_name || '', quantity: String(sg.quantity || 1), suggested: true,
+  }))
+  const linesForPhoto = (photo) => newLines[photo.id] ?? suggestedLinesFor(photo)
+
+  // Stores whichever suggestions are still on the card (null once none are left).
+  async function saveRemainingSuggestions(photo, lines) {
+    const remaining = lines.filter(l => l.suggested && l.supply_name.trim())
+      .map(l => ({ supply_name: l.supply_name.trim(), quantity: Number(l.quantity) > 0 ? Number(l.quantity) : 1 }))
+    const value = remaining.length ? remaining : null
+    const { error } = await supabase.schema('Cores').from('gear_photos').update({ suggested_supplies: value }).eq('id', photo.id)
+    if (error) { alert('Error saving: ' + error.message); return }
+    setPhotos(p => p.map(x => x.id === photo.id ? { ...x, suggested_supplies: value } : x))
+  }
 
   // The one write for the whole card: every ticked line ends up on the
   // timesheet, every unticked one doesn't. Unticking an already-applied line
@@ -341,6 +361,9 @@ export default function GearPhotos() {
     const { data: fresh } = await supabase.schema('Cores').from('job_supplies')
       .select('id, source_photo_id, supply_name, quantity, applied_at, applied_by, billed_at')
       .eq('source_photo_id', photo.id)
+    // Whatever was suggested has now been saved or dropped — clear it (before
+    // the card's unsaved lines reset) so it doesn't reappear as an unsaved line.
+    if (photo.suggested_supplies) await saveRemainingSuggestions(photo, [])
     setSuppliesByPhoto(m => ({ ...m, [photo.id]: fresh || [] }))
     setNewLines(d => { const n = { ...d }; delete n[photo.id]; return n })
     setRowEdits(d => {
@@ -381,26 +404,9 @@ export default function GearPhotos() {
   async function remove(photo) {
     if (!confirm('Delete this photo? This removes the file and its record permanently.')) return
     setSavingId(photo.id)
-    // job_supplies.source_photo_id is ON DELETE SET NULL, not CASCADE — deleting
-    // just the photo silently detaches (not removes) any supply line it produced,
-    // including ones already applied to the timesheet, leaving an orphaned charge
-    // with no photo and no timesheet entry behind it (confirmed in production,
-    // Jim Jardine, 2026-08-28). Clean those up too, same as everywhere else this
-    // codebase touches job_supplies: unbilled ones are safe to delete outright;
-    // a billed one is real billing history, so it's left alone (still linked to
-    // this photo id — harmless once the photo record is gone).
-    const { data: linkedSupplies, error: lookupError } = await supabase.schema('Cores').from('job_supplies')
-      .select('id, billed_at').eq('source_photo_id', photo.id)
-    if (lookupError) { alert('Error checking linked supplies: ' + lookupError.message); setSavingId(null); return }
-    const unbilledIds = (linkedSupplies || []).filter(s => !s.billed_at).map(s => s.id)
-    if (unbilledIds.length > 0) {
-      const { error: supplyError } = await supabase.schema('Cores').from('job_supplies').delete().in('id', unbilledIds)
-      if (supplyError) { alert('Error removing linked supply lines: ' + supplyError.message); setSavingId(null); return }
-    }
-    const { error: storageError } = await supabase.storage.from('gear-photos').remove([photo.storage_path, photo.thumb_path].filter(Boolean))
-    if (storageError) { alert('Error deleting file: ' + storageError.message); setSavingId(null); return }
-    const { error } = await supabase.schema('Cores').from('gear_photos').delete().eq('id', photo.id)
-    if (error) alert('File removed but record delete failed: ' + error.message)
+    // Supply clean-up + file + row — see deleteGearPhoto in utils/media.js.
+    const { error } = await deleteGearPhoto(supabase, photo)
+    if (error) alert(error.message)
     else setPhotos(p => p.filter(x => x.id !== photo.id))
     setSavingId(null)
   }
@@ -672,6 +678,12 @@ export default function GearPhotos() {
                               onChange={e => set({ quantity: e.target.value })} style={qtyStyle} />
                             <input value={v.supply_name} placeholder="Description" disabled={busy}
                               onChange={e => set({ supply_name: e.target.value })} style={descStyle} />
+                            {/* Added by the SMS bot from the photo itself (supply_items) — she can
+                                edit or ✕ it like any other line. */}
+                            {row.applied_by === 'Auto (photo)' && (
+                              <span title="Recognised in the photo and added automatically"
+                                style={{ flexShrink: 0, fontSize: '0.68rem', color: '#2e7d32', background: '#e8f5e9', border: '1px solid #c8e6c9', borderRadius: 3, padding: '0.1rem 0.3rem' }}>auto</span>
+                            )}
                             <button type="button" onClick={() => deleteSupplyRow(row)}
                               disabled={busy} title="Remove from this job's supplies"
                               style={{ flexShrink: 0, padding: '0.2rem 0.5rem', border: '1px solid #fcc', background: '#fee', color: '#c0392b', borderRadius: 4, cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600 }}
@@ -692,7 +704,15 @@ export default function GearPhotos() {
                               auto-filled draft from a caption that isn't a real supply)
                               was untagging the whole photo, wiping every other line on it
                               too. Reported by Jim, 2026-08-28. */}
-                          <button type="button" onClick={() => setLines(lines.filter((_, xi) => xi !== i))}
+                          {l.suggested && (
+                            <span title="Read on the photo by the SMS bot — not on the timesheet until you save it"
+                              style={{ flexShrink: 0, fontSize: '0.68rem', color: '#8a5a00', background: '#fff6e0', border: '1px solid #f0d9a8', borderRadius: 3, padding: '0.1rem 0.3rem' }}>suggested</span>
+                          )}
+                          <button type="button" onClick={() => {
+                              const next = lines.filter((_, xi) => xi !== i)
+                              setLines(next)
+                              if (l.suggested) saveRemainingSuggestions(photo, next)
+                            }}
                             disabled={busy} title="Remove this line"
                             style={{ flexShrink: 0, padding: '0.2rem 0.5rem', border: '1px solid #fcc', background: '#fee', color: '#c0392b', borderRadius: 4, cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600 }}
                           >✕</button>
@@ -741,30 +761,7 @@ export default function GearPhotos() {
         })}
       </div>
 
-      {lightbox && (
-        <div
-          onClick={() => setLightbox(null)}
-          style={{
-            position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 1000,
-            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', cursor: 'zoom-out',
-          }}
-        >
-          {/* Click-through blocked for both — video so tapping play/pause/scrub on
-              the native controls doesn't also close the lightbox, images so
-              MediaViewer's own click-drag-to-pan doesn't close it either. Only
-              clicking the surrounding backdrop closes it now. */}
-          <div
-            onClick={e => e.stopPropagation()}
-            style={{ maxWidth: '100%', maxHeight: '100%' }}
-          >
-            <MediaViewer
-              src={publicUrl(lightbox.storage_path)}
-              alt={lightbox.ship_or_job || 'gear photo'}
-              style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 4 }}
-            />
-          </div>
-        </div>
-      )}
+      {lightbox && <PhotoLightbox photo={lightbox} onClose={() => setLightbox(null)} zIndex={1000} />}
     </div>
   )
 }

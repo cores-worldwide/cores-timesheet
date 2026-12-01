@@ -1,8 +1,12 @@
 import React, { useState, useEffect } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { supabase } from '../supabaseClient'
-import { fetchDailyOTContext, computeDailyOTSplit } from '../utils/entrySave'
+import { draftEntries } from '../utils/draftEntries'
+import { fetchDailyOTContext, computeDailyOTSplit, fixShiftAmPm, amPmFixNote } from '../utils/entrySave'
 import JobPicker from './JobPicker'
+import AutoGrowTextarea from './AutoGrowTextarea'
+import PhotoEditSheet, { PhotoThumbs } from './PhotoEditSheet'
+import { addTechPhotos } from '../utils/media'
 import './employee.css'
 
 const blankEntry = () => ({ job_number: '', hours: '', description: '' })
@@ -33,9 +37,15 @@ export default function PendingEntryEdit({ employee }) {
   const [timeIn, setTimeIn] = useState('')
   const [timeOut, setTimeOut] = useState('')
   const [lunchMinutes, setLunchMinutes] = useState('')
+  const [amPmNote, setAmPmNote] = useState('')
   const [perDiemLocation, setPerDiemLocation] = useState('')
   const [entries, setEntries] = useState([blankEntry()])
   const [supplies, setSupplies] = useState([blankSupply()])
+  const [photos, setPhotos] = useState([])
+  const [photoJobNumber, setPhotoJobNumber] = useState(null)
+  const [uploadingPhoto, setUploadingPhoto] = useState(false)
+  const [addingPhoto, setAddingPhoto] = useState(false)
+  const [openPhoto, setOpenPhoto] = useState(null)
 
   useEffect(() => {
     supabase.schema('Cores').from('jobs').select('id, job_number, description, vessels(name)').order('job_number').then(({ data }) => setJobs(data || []))
@@ -61,29 +71,61 @@ export default function PendingEntryEdit({ employee }) {
       setSupplies((data.supplies || []).length > 0 ? data.supplies.map(s => ({
         job_number: s.job_number || '', supply_name: s.supply_name || '', quantity: s.quantity != null ? String(s.quantity) : '1',
       })) : [blankSupply()])
+      loadPhotos(data.work_date)
       setLoading(false)
     }
     load()
     return () => { cancelled = true }
   }, [subId, employee.id])
 
+  async function loadPhotos(ymd) {
+    const { data } = await supabase.schema('Cores').from('gear_photos')
+      .select('*').eq('employee_id', employee.id).eq('work_date', ymd)
+      .order('created_at', { ascending: false })
+    setPhotos(data || [])
+  }
+
+  // Adding a photo here saves it straight away, same as "+ Photo" on the day
+  // card — it's its own gear_photos row, not part of this day's text, so
+  // Save/Cancel below don't touch it. Job defaults to the day's only job.
+  const entryJobNumbers = [...new Set(entries.map(e => e.job_number.trim()).filter(Boolean))]
+  const photoJob = photoJobNumber ?? (entryJobNumbers.length === 1 ? entryJobNumbers[0] : '')
+  async function uploadPhotos(files) {
+    setUploadingPhoto('Uploading…'); setError('')
+    const job = photoJob ? jobs.find(j => j.job_number === photoJob) || null : null
+    const { error: err } = await addTechPhotos(supabase, {
+      employeeId: employee.id, ymd: sub.work_date, job, files,
+      onProgress: (n, total) => setUploadingPhoto(total > 1 ? `Uploading ${n} of ${total}…` : 'Uploading…'),
+    })
+    await loadPhotos(sub.work_date)
+    if (err) setError(err.message)
+    else { setAddingPhoto(false); setPhotoJobNumber(null) }
+    setUploadingPhoto(false)
+  }
+
   const setEntryField = (i, field, value) => setEntries(rows => rows.map((r, j) => j === i ? { ...r, [field]: value } : r))
   const setSupplyField = (i, field, value) => setSupplies(rows => rows.map((r, j) => j === i ? { ...r, [field]: value } : r))
 
-  async function saveEdit() {
-    const cleaned = entries
-      .filter(e => e.job_number.trim() || e.description.trim() || e.hours !== '')
-      .map(e => ({ job_number: e.job_number.trim(), hours: Number(e.hours) || 0, description: e.description.trim() }))
+  // Phone left the picker on the wrong AM/PM (see fixShiftAmPm) — correct it
+  // in the fields and tell the tech, rather than sending 4:00 AM to the office.
+  function checkAmPm() {
+    const hours = entries.reduce((s, e) => s + (Number(e.hours) || 0), 0)
+    const fix = fixShiftAmPm(timeIn, timeOut, hours, lunchMinutes)
+    if (!fix.changed) return
+    setTimeIn(fix.time_in); setTimeOut(fix.time_out)
+    setAmPmNote(amPmFixNote(fix))
+  }
 
-    if (cleaned.some(e => !e.job_number)) { setError('Every entry needs a job'); return }
-    if (cleaned.some(e => !(Number(e.hours) >= 0))) { setError('Hours can\'t be blank (0 is fine for a day off)'); return }
+  async function saveEdit() {
+    const cleaned = draftEntries(entries)
+
     if (cleaned.length === 0) { setError('Add at least one job'); return }
-    if (cleaned.some(e => !e.description)) { setError('Add a note describing what was done for each job'); return }
     setSaving(true); setError('')
 
     const { statDay, dailyOTThreshold, alreadyWorked: startAlready } = await fetchDailyOTContext(supabase, employee.id, sub.work_date)
     let alreadyWorked = startAlready
     const entriesWithOT = cleaned.map(e => {
+      if (e.hours == null) return { ...e, reg_hours: null, ot_hours: null }
       const { reg, ot } = computeDailyOTSplit(e.hours, alreadyWorked, dailyOTThreshold, statDay)
       alreadyWorked += e.hours
       return { ...e, reg_hours: Math.round(reg * 100) / 100, ot_hours: Math.round(ot * 100) / 100 }
@@ -97,9 +139,11 @@ export default function PendingEntryEdit({ employee }) {
         quantity: Number(s.quantity) > 0 ? Number(s.quantity) : 1,
       }))
 
+    // Backstop for checkAmPm() — the onBlur that normally catches it can be skipped
+    const ampm = fixShiftAmPm(timeIn, timeOut, entriesWithOT.reduce((s, e) => s + e.hours, 0), lunchMinutes)
     const updates = {
-      time_in: timeIn || null,
-      stated_time_out: timeOut || null,
+      time_in: ampm.time_in || null,
+      stated_time_out: ampm.time_out || null,
       lunch_minutes: lunchMinutes !== '' ? Number(lunchMinutes) : null,
       per_diem_location: perDiemLocation.trim() || null,
       entries: entriesWithOT,
@@ -109,7 +153,7 @@ export default function PendingEntryEdit({ employee }) {
       pending_questions: [],
       // Editing it yourself answers whatever the bot was waiting on, and if the
       // office had declined it, fixing it up puts it back in front of them.
-      status: sub.status === 'approved' ? sub.status : 'submitted',
+      status: 'submitted',
       updated_at: new Date().toISOString(),
     }
 
@@ -127,18 +171,24 @@ export default function PendingEntryEdit({ employee }) {
       }
     }
 
-    const { error: err } = await supabase.schema('Cores').from('sms_submissions')
-      .update(updates).eq('id', sub.id).eq('employee_id', employee.id)
+    // Refused if the office approved it while this screen was open (see
+    // persistLog in EmployeeHome) — show the locked notice instead.
+    const { data: saved, error: err } = await supabase.schema('Cores').from('sms_submissions')
+      .update(updates).eq('id', sub.id).eq('employee_id', employee.id).neq('status', 'approved')
+      .select('id')
     if (err) { setError(err.message); setSaving(false); return }
+    if (!saved || saved.length === 0) { setError('locked'); setSaving(false); return }
     setSaving(false)
     navigate('..')
   }
 
   async function discard() {
     setSaving(true)
-    const { error: err } = await supabase.schema('Cores').from('sms_submissions')
-      .delete().eq('id', sub.id).eq('employee_id', employee.id)
+    const { data: deleted, error: err } = await supabase.schema('Cores').from('sms_submissions')
+      .delete().eq('id', sub.id).eq('employee_id', employee.id).neq('status', 'approved')
+      .select('id')
     if (err) { setError(err.message); setSaving(false); return }
+    if (!deleted || deleted.length === 0) { setError('locked'); setSaving(false); return }
     navigate('..')
   }
 
@@ -165,13 +215,14 @@ export default function PendingEntryEdit({ employee }) {
         <div className="emp-row-2">
           <div className="emp-field">
             <label>Time in</label>
-            <input type="time" value={timeIn} onChange={e => setTimeIn(e.target.value)} />
+            <input type="time" value={timeIn} onChange={e => setTimeIn(e.target.value)} onBlur={checkAmPm} />
           </div>
           <div className="emp-field">
             <label>Time out</label>
-            <input type="time" value={timeOut} onChange={e => setTimeOut(e.target.value)} />
+            <input type="time" value={timeOut} onChange={e => setTimeOut(e.target.value)} onBlur={checkAmPm} />
           </div>
         </div>
+        {amPmNote && <div className="emp-ampm-note">{amPmNote}</div>}
 
         <div className="emp-row-2">
           <div className="emp-field">
@@ -199,16 +250,49 @@ export default function PendingEntryEdit({ employee }) {
             </div>
             <div className="emp-field">
               <label>Notes</label>
-              <textarea rows={2} value={line.description} onChange={e => setEntryField(i, 'description', e.target.value)} />
+              <AutoGrowTextarea value={line.description} onChange={e => setEntryField(i, 'description', e.target.value)} />
             </div>
           </div>
         ))}
-        <button className="emp-btn emp-btn-secondary emp-btn-small" onClick={() => setEntries(rows => [...rows, blankEntry()])}>+ Add another job</button>
+        {/* "+ Photo" sits beside "+ Add another job", same as a new day on the
+            home screen; its job picker opens underneath. */}
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <button className="emp-btn emp-btn-secondary emp-btn-small" onClick={() => setEntries(rows => [...rows, blankEntry()])}>+ Add another job</button>
+          {!addingPhoto && (
+            <button className="emp-btn emp-btn-secondary emp-btn-small"
+              onClick={() => { setAddingPhoto(true); setError('') }}>+ Photo</button>
+          )}
+        </div>
+        {addingPhoto && (
+          <div style={{ marginTop: '0.5rem' }}>
+            <div className="emp-field">
+              <label>Job this photo is for (optional)</label>
+              <JobPicker jobs={jobs} value={photoJob} onChange={(job) => setPhotoJobNumber(job.job_number)} placeholder="No job — office will sort it out" />
+              {photoJob && (
+                <button type="button" className="emp-inline-link" style={{ marginTop: '0.3rem', fontSize: '0.8rem' }}
+                  onClick={() => setPhotoJobNumber('')}>Clear job</button>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem' }}>
+              {/* Same visible-but-transparent file input as the day card's "+ Photo"
+                  — display:none blocks the native picker on iOS Safari. */}
+              <label className="emp-btn" style={{ position: 'relative', overflow: 'hidden', opacity: uploadingPhoto ? 0.5 : 1 }}>
+                {uploadingPhoto || 'Take / choose photos or videos'}
+                <input type="file" accept="image/*,video/*" multiple disabled={!!uploadingPhoto}
+                  style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0 }}
+                  onChange={e => { const fs = [...(e.target.files || [])]; e.target.value = ''; if (fs.length) uploadPhotos(fs) }} />
+              </label>
+              <button className="emp-btn emp-btn-secondary" disabled={!!uploadingPhoto}
+                onClick={() => { setAddingPhoto(false); setPhotoJobNumber(null) }}>Cancel</button>
+            </div>
+          </div>
+        )}
+        <PhotoThumbs photos={photos} onOpen={setOpenPhoto} style={{ marginTop: '0.5rem' }} />
+        {photos.length > 0 && <div className="emp-hint">Tap a photo to change its job or caption, or delete it. Photo changes save straight away.</div>}
 
         <div style={{ marginTop: '1rem' }}>
           <label style={{ fontSize: '0.85rem', fontWeight: 600, color: '#444' }}>Supplies used (optional)</label>
           {supplies.map((line, i) => {
-            const entryJobNumbers = [...new Set(entries.map(e => e.job_number.trim()).filter(Boolean))]
             return (
               <div key={i} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', marginTop: '0.4rem' }}>
                 <div className="emp-row-2" style={{ flex: 1 }}>
@@ -234,6 +318,7 @@ export default function PendingEntryEdit({ employee }) {
 
         <div style={{ marginTop: '1.5rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
           <button className="emp-btn" disabled={saving} onClick={saveEdit}>{saving ? 'Saving…' : 'Save'}</button>
+          <button className="emp-btn emp-btn-secondary" disabled={saving} onClick={() => navigate('..')}>Cancel</button>
           {confirmDiscard ? (
             <div style={{ textAlign: 'center', fontSize: '0.9rem' }}>
               Discard this day's text?{' '}
@@ -246,6 +331,10 @@ export default function PendingEntryEdit({ employee }) {
           )}
         </div>
       </div>
+      {openPhoto && (
+        <PhotoEditSheet photo={openPhoto} jobs={jobs} employeeId={employee.id}
+          onClose={() => setOpenPhoto(null)} onChanged={() => loadPhotos(sub.work_date)} />
+      )}
     </div>
   )
 }

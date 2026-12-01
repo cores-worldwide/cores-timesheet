@@ -1,5 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts"
 import { createClient } from "jsr:@supabase/supabase-js@2"
+import { mergeEntries, parsedWorkEntries, unparsedWorkEntry } from "./entries.js"
+import { parseDayOffText } from "./dayOff.js"
 
 // Handles both SMS (via Twilio) and WhatsApp (via Twilio Messaging API)
 // Webhook payload is identical for both; Twilio routes based on channel config
@@ -328,6 +330,207 @@ async function savePhotoToStorage(
   }
 }
 
+// ── Automatic supply logging from photos ─────────────────────────────────────
+// Techs photograph the consumable they used (a brake clean can, a Würth Film
+// can, or the shelf label for a scrubby pad) and Tracy used to open every photo
+// and type the supply line by hand. When auto_supply_from_photos is on, a
+// photo with a job is checked against Cores.supply_items and any recognised
+// item goes straight onto the job's supplies, stamped applied_by 'Auto (photo)'
+// so she can see where it came from and remove it on the photo card (Jim,
+// 2026-09-30). It never double-logs: if the same item is already logged for
+// that employee/day/job, or that day's not-yet-approved text already reports
+// it (the usual "brake clean (see photo)"), the photo adds nothing.
+const AUTO_SUPPLY_BY = 'Auto (photo)'
+
+// Same loose match as src/utils/supplyMatch.js — "Brake clean", "brake
+// cleaner", "break clean (see photo)" all count as the same item.
+function looksLikeSameSupply(a: string, b: string): boolean {
+  const norm = (s: string) => (s || '').toLowerCase().replace(/[üù]/g, 'u').replace(/[^a-z0-9]+/g, ' ').trim()
+  const na = norm(a), nb = norm(b)
+  if (!na || !nb) return false
+  // Different part numbers = different items, however alike the words are
+  // ("Scrubby pad N74000" vs "Scrubby pad N85100" are different grits).
+  // A part number has a digit plus a letter (N74000) or 5+ digits; a bare
+  // 4-digit word is a job number ("Job#4685 scrubby pad"), not a part number.
+  const codes = (s: string) => s.split(' ').filter(w => /\d/.test(w) && (/[a-z]/.test(w) || w.length >= 5))
+  const ca = codes(na), cb = codes(nb)
+  if (ca.length && cb.length && !ca.some(c => cb.includes(c))) return false
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true
+  const wordsA = new Set(na.split(' ').filter(w => w.length >= 4))
+  return nb.split(' ').filter(w => w.length >= 4).some(w => wordsA.has(w))
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  return btoa(bin)
+}
+
+type SupplyItem = { id: string; name: string; identify_by: string; part_numbers: string[] }
+type IdentifiedSupply = { item_id: string; name: string; quantity: number; evidence: string }
+type SuggestedSupply = { supply_name: string; quantity: number; evidence: string }
+
+// Asks Claude which (if any) of the known supply items the photo shows. Only
+// items from the list can come back, and only with the text it actually read.
+async function identifySuppliesInPhoto(imageB64: string, mediaType: string, caption: string | null, items: SupplyItem[]): Promise<{ known: IdentifiedSupply[]; other: SuggestedSupply[] }> {
+  const list = items.map(i => `- id ${i.id}: "${i.name}" — ${i.identify_by}${i.part_numbers.length ? ` Part numbers: ${i.part_numbers.join(', ')}.` : ''}`).join('\n')
+  const system = `You check photos that marine shop technicians text in, to see whether they show one of a short list of shop consumables used on a job.
+
+Known items:
+${list}
+
+Rules:
+- If the photo is a receipt, invoice, packing slip, measurement sheet or any other document or screen, report nothing at all (both lists empty) — items printed on paper were not used on the job.
+- Only report an item when you can actually read its product name or part number in the photo (or, for a can, clearly recognise that exact product). Never guess from colour or brand alone. If unsure, report nothing.
+- Pads look alike across grits, so a pad counts only when its shelf/bin label part number is readable.
+- Shelf photos often show several bins and labels. Report only the one the tech meant: the label whose part number or name matches the caption (e.g. caption "#7485" -> label 07485); if the caption names none, only the label directly on the stock the photo is centred on. Never report neighbouring bins. If you can't tell which one was meant, report nothing.
+- Quantity: if the caption states a number (e.g. "qt1", "x2", "2 cans", "1 pc", "1x", "3 disks"), use it. Otherwise count separate cans of that item visible in the photo. For a shelf-label photo with no number in the caption, use 1. Never use the package quantity printed on a label or box ("Pkg Qty 25", "25 per box") — that is the box size, not what was used.
+- Separately, under other_consumables, list any OTHER shop consumable whose product label (bin label, box or can) is visible in the photo and is not a known item. Never build one from the caption's words alone — things used up on a job such as rags, tape, silicone, sealant, sanding discs, abrasives, cable ties, lubricants, paint. Name it the way it would appear on a supply list, from what you can read (product name, size, grit, part number), e.g. "Roloc disc 2in 36 grit (N123456)". Same quantity rules. Leave it empty when unsure.
+- Never report tools, machinery, engine parts, fasteners, measurement sheets, receipts or paperwork as supplies.
+Answer with the report_supplies tool.`
+  const payload = JSON.stringify({
+    model: 'claude-haiku-4-5-20251001',
+    max_tokens: 500,
+    system,
+    messages: [{ role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: mediaType, data: imageB64 } },
+      { type: 'text', text: `Caption texted with the photo: ${caption?.trim() ? `"${caption.trim()}"` : '(none)'}` },
+    ] }],
+    tools: [{
+      name: 'report_supplies',
+      description: 'Report which known items the photo shows (empty list if none).',
+      input_schema: {
+        type: 'object',
+        properties: {
+          items: { type: 'array', items: { type: 'object', properties: {
+            item_id: { type: 'string', description: 'id from the known items list' },
+            quantity: { type: 'integer', minimum: 1 },
+            evidence: { type: 'string', description: 'the product name or part number you read' },
+          }, required: ['item_id', 'quantity', 'evidence'] } },
+          other_consumables: { type: 'array', items: { type: 'object', properties: {
+            name: { type: 'string', description: 'supply-list name, including size/grit/part number when readable' },
+            quantity: { type: 'integer', minimum: 1 },
+            evidence: { type: 'string', description: 'the label text you read' },
+          }, required: ['name', 'quantity', 'evidence'] } },
+        },
+        required: ['items', 'other_consumables'],
+      },
+    }],
+    tool_choice: { type: 'tool', name: 'report_supplies' },
+  })
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': Deno.env.get('ANTHROPIC_API_KEY')!, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: payload,
+  })
+  if (!res.ok) throw new Error(`Claude supply check failed (${res.status}): ${(await res.text().catch(() => '')).slice(0, 200)}`)
+  const data = await res.json()
+  countClaudeCall(data)
+  const input = (data.content || []).find((c: any) => c.type === 'tool_use')?.input || {}
+  const qty = (v: any) => { const q = Math.round(Number(v)); return q >= 1 && q <= 100 ? q : 1 }
+  const byId = new Map(items.map(i => [i.id, i]))
+  const known: IdentifiedSupply[] = []
+  for (const f of input.items || []) {
+    const item = byId.get(String(f?.item_id))
+    if (!item || known.some(o => o.item_id === item.id)) continue
+    known.push({ item_id: item.id, name: item.name, quantity: qty(f.quantity), evidence: String(f.evidence || '').slice(0, 200) })
+  }
+  // Suggested (unlisted) items: the quantity must come from the caption. Only
+  // a small number the tech typed counts ("3 disks", "x2", "qt1") — not a job
+  // or part number, and never the box size printed on a bin label ("Pkg Qty
+  // 25"), which the model kept reading as the quantity. No number -> 1.
+  const captionQty = (caption || '').match(/(?<![#\d/.])\d{1,2}(?![\d/.])/)
+  const suggestedQty = captionQty ? qty(captionQty[0]) : 1
+  // A suggestion that is really a known item (the model listed it twice) is dropped.
+  const other: SuggestedSupply[] = (input.other_consumables || [])
+    .map((f: any) => ({ supply_name: String(f?.name || '').trim().slice(0, 120), quantity: Math.min(qty(f?.quantity), suggestedQty), evidence: String(f?.evidence || '').slice(0, 200) }))
+    .filter((o: SuggestedSupply) => o.supply_name && !known.some(k => looksLikeSameSupply(k.name, o.supply_name)))
+    .slice(0, 5)
+  return { known, other }
+}
+
+// Checks one saved photo and (unless dryRun) logs what it finds. Runs in the
+// background after the tech's reply has gone out; every failure is logged and
+// swallowed — the photo itself is already safely saved either way.
+async function autoLogSuppliesFromPhoto(
+  supabase: any,
+  photo: { id: string; storage_path: string; employee_id: string | null; work_date: string; job_id: string | null; note: string | null; photo_type: string | null },
+  { dryRun = false }: { dryRun?: boolean } = {},
+): Promise<{ identified: IdentifiedSupply[]; suggested: SuggestedSupply[]; logged: string[]; skipped: string[]; reason?: string }> {
+  const result = { identified: [] as IdentifiedSupply[], suggested: [] as SuggestedSupply[], logged: [] as string[], skipped: [] as string[] }
+  try {
+    if (!photo.job_id || !photo.employee_id) return { ...result, reason: 'photo has no job or employee' }
+    const ext = (photo.storage_path.split('.').pop() || '').toLowerCase()
+    const mediaType = ext === 'png' ? 'image/png' : ext === 'gif' ? 'image/gif' : ext === 'webp' ? 'image/webp' : (ext === 'jpg' || ext === 'jpeg') ? 'image/jpeg' : null
+    if (!mediaType) return { ...result, reason: 'not an image' }
+    if (photo.photo_type && photo.photo_type !== 'supply') return { ...result, reason: `photo is tagged ${photo.photo_type}` }
+
+    if (!dryRun) {
+      const { data: flag } = await supabase.from('payroll_config').select('value').eq('key', 'auto_supply_from_photos').maybeSingle()
+      if (Number(flag?.value) !== 1) return { ...result, reason: 'auto_supply_from_photos is off' }
+    }
+    const { data: items } = await supabase.from('supply_items').select('id, name, identify_by, part_numbers').eq('active', true)
+    if (!items?.length) return { ...result, reason: 'no active supply items' }
+
+    // Read-only download of the stored original (never modified — photos are evidence).
+    const { data: blob, error: dlError } = await supabase.storage.from('gear-photos').download(photo.storage_path)
+    if (dlError || !blob) return { ...result, reason: `download failed: ${dlError?.message}` }
+    const { known: identified, other } = await identifySuppliesInPhoto(bytesToBase64(new Uint8Array(await blob.arrayBuffer())), mediaType, photo.note, items)
+    result.identified = identified
+    result.suggested = other
+    if (dryRun || (identified.length === 0 && other.length === 0)) return result
+
+    const { data: jobRow } = await supabase.from('jobs').select('job_number').eq('id', photo.job_id).maybeSingle()
+    const { data: existing } = await supabase.from('job_supplies').select('supply_name')
+      .eq('employee_id', photo.employee_id).eq('work_date', photo.work_date).eq('job_id', photo.job_id).not('applied_at', 'is', null)
+    const { data: openSubs } = await supabase.from('sms_submissions').select('supplies')
+      .eq('employee_id', photo.employee_id).eq('work_date', photo.work_date).in('status', ['collecting', 'submitted'])
+    const textedSupplies = (openSubs || []).flatMap((s: any) => s.supplies || [])
+      .filter((t: any) => !t.job_number || !jobRow?.job_number || String(t.job_number).toUpperCase() === String(jobRow.job_number).toUpperCase())
+
+    const inserts: any[] = []
+    for (const it of identified) {
+      const already = (existing || []).find((r: any) => looksLikeSameSupply(it.name, r.supply_name))
+      const texted = textedSupplies.find((t: any) => looksLikeSameSupply(it.name, t.supply_name || ''))
+      if (already || texted) {
+        result.skipped.push(`${it.name} — already ${already ? `logged as "${already.supply_name}"` : `in today's text as "${texted.supply_name}"`}`)
+        continue
+      }
+      inserts.push({
+        job_id: photo.job_id, employee_id: photo.employee_id, work_date: photo.work_date,
+        supply_name: it.name, quantity: it.quantity, source_photo_id: photo.id,
+        applied_at: new Date().toISOString(), applied_by: AUTO_SUPPLY_BY,
+      })
+    }
+    if (inserts.length > 0) {
+      const { error } = await supabase.from('job_supplies').insert(inserts)
+      if (error) return { ...result, reason: `insert failed: ${error.message}` }
+      result.logged = inserts.map(i => `${i.quantity} × ${i.supply_name}`)
+    }
+    // Consumables not in supply_items: left on the photo as suggestions for
+    // Tracy to confirm — never put on the timesheet by the bot. Ones already
+    // logged or texted that day are left out, same as above.
+    result.suggested = other.filter(o =>
+      !(existing || []).some((r: any) => looksLikeSameSupply(o.supply_name, r.supply_name)) &&
+      !textedSupplies.some((t: any) => looksLikeSameSupply(o.supply_name, t.supply_name || '')))
+    // Tag it as a supply photo so it shows under Supplies in Gear Photos with
+    // its lines/suggestions (or, when a known item was skipped as already
+    // logged, for her to glance at as before). Not when every suggestion was
+    // filtered out: that left an ordinary work photo with a spray can in the
+    // background tagged supply with nothing on it (2026-10-01).
+    const photoUpdate: any = {}
+    const isSupplyPhoto = result.logged.length > 0 || result.suggested.length > 0 || result.skipped.length > 0
+    if (!photo.photo_type && isSupplyPhoto) photoUpdate.photo_type = 'supply'
+    if (result.suggested.length) photoUpdate.suggested_supplies = result.suggested
+    if (Object.keys(photoUpdate).length) await supabase.from('gear_photos').update(photoUpdate).eq('id', photo.id)
+    console.error(`auto supply ${photo.id}: logged [${result.logged.join('; ')}] suggested [${result.suggested.map(o => o.supply_name).join('; ')}] skipped [${result.skipped.join('; ')}]`)
+    return result
+  } catch (err: any) {
+    console.error(`auto supply ${photo.id} failed:`, err.message)
+    return { ...result, reason: `error: ${err.message}` }
+  }
+}
+
 function twiML(msg: string): Response {
   const safe = msg.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   return new Response(
@@ -400,6 +603,53 @@ async function sendTwilioSMS(to: string, body: string): Promise<{ ok: boolean; e
   return { ok: true }
 }
 
+// ── Live usage counters (Traffic Desk) ─────────────────────────────────────
+// Adds to today's totals in Cores.usage_daily for Jim's private cost
+// dashboard: each Claude call and each Resend email. Nothing else reports
+// these (the Anthropic account is an individual plan with no usage API).
+// Runs in the background via waitUntil, and a failure is only logged, so
+// counting can never delay or break a reply to the crew.
+let usageDb: any = null
+type UsageBump = { service: string; metric: string; value: number; unit: string; cost_usd?: number | null }
+function countUsage(rows: UsageBump[]) {
+  const task = (async () => {
+    try {
+      usageDb ??= createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { db: { schema: 'Cores' } })
+      const { error } = await usageDb.rpc('usage_bump', { p_rows: rows })
+      if (error) console.error('countUsage failed:', error.message)
+    } catch (e) {
+      console.error('countUsage failed:', (e as Error).message)
+    }
+  })()
+  try {
+    // @ts-ignore — EdgeRuntime is a Supabase/Deno Deploy global for background tasks, not in the standard lib types.
+    EdgeRuntime.waitUntil(task)
+  } catch { /* outside the edge runtime: the promise still runs */ }
+}
+
+// Claude Haiku 4.5 list prices, USD per million tokens (platform.claude.com
+// pricing page, checked 2026-10-06). Update if the model or prices change.
+const HAIKU_PRICE = { input: 1, cacheWrite: 1.25, cacheRead: 0.10, output: 5 }
+function claudeCallCost(usage: any): number {
+  if (!usage) return 0
+  return ((usage.input_tokens || 0) * HAIKU_PRICE.input +
+    (usage.cache_creation_input_tokens || 0) * HAIKU_PRICE.cacheWrite +
+    (usage.cache_read_input_tokens || 0) * HAIKU_PRICE.cacheRead +
+    (usage.output_tokens || 0) * HAIKU_PRICE.output) / 1e6
+}
+// Call with a successful Messages API response body. No usage = nothing billed.
+function countClaudeCall(data: any) {
+  const u = data?.usage
+  if (!u) return
+  const cost = claudeCallCost(u)
+  countUsage([
+    { service: 'claude', metric: 'calls', value: 1, unit: 'calls' },
+    { service: 'claude', metric: 'cost', value: cost, unit: 'usd', cost_usd: cost },
+    { service: 'claude', metric: 'input_tokens', value: (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), unit: 'tokens' },
+    { service: 'claude', metric: 'output_tokens', value: u.output_tokens || 0, unit: 'tokens' },
+  ])
+}
+
 // bluelightgin.com is a verified Resend sending domain (as of 2026-08-11) —
 // the shared onboarding@resend.dev sender only ever delivers to the Resend
 // account's own address, so alerts to anyone else (e.g. Tracy) silently
@@ -425,6 +675,7 @@ async function sendResendEmail(to: string, subject: string, text: string): Promi
     const detail = await res.text().catch(() => '')
     return { ok: false, error: `Resend send failed (${res.status}): ${detail.slice(0, 200)}` }
   }
+  countUsage([{ service: 'resend', metric: 'emails', value: 1, unit: 'emails' }])
   return { ok: true }
 }
 
@@ -493,6 +744,30 @@ function minsToTime(mins: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
 }
 
+// Same rule as fixShiftAmPm in src/utils/entrySave.js — keep the two in step.
+// A stop time before the start time is almost always a 12-hour AM/PM slip
+// ("out 4" read as 04:00, or "in 7:00" as 19:00); ~40 hand-fixed in SMS Review
+// Aug 17 – Oct 5 2026. Flips the in time to AM when that makes the shift
+// valid, otherwise the out time to PM — unless the job hours fit a real
+// overnight shift better than the PM reading.
+function fixShiftAmPm(timeIn: string | null, timeOut: string | null, totalHours = 0, lunchMinutes = 0):
+  { time_in: string | null, time_out: string | null, changed: 'in' | 'out' | null } {
+  const same = { time_in: timeIn, time_out: timeOut, changed: null }
+  if (!timeIn || !timeOut) return same
+  const inM = timeToMins(timeIn), outM = timeToMins(timeOut)
+  if (!(outM < inM)) return same
+  if (inM >= 720 && inM - 720 < outM) return { time_in: minsToTime(inM - 720), time_out: timeOut, changed: 'in' }
+  if (outM < 720 && outM + 720 > inM) {
+    if (totalHours > 0) {
+      const pmGap = Math.abs(outM + 720 - inM - lunchMinutes - totalHours * 60)
+      const overnightGap = Math.abs(outM + 1440 - inM - lunchMinutes - totalHours * 60)
+      if (overnightGap < pmGap) return same
+    }
+    return { time_in: timeIn, time_out: minsToTime(outM + 720), changed: 'out' }
+  }
+  return same
+}
+
 function friendlyTime(t: string): string {
   const total = timeToMins(t)
   const h = Math.floor(total / 60) % 24
@@ -513,6 +788,7 @@ function friendlyDate(d: string): string {
 function calcOTBreakdown(entries: any[], dailyThreshold: number, alreadyWorked = 0): any[] {
   let regLeft = Math.max(0, dailyThreshold - alreadyWorked)
   return entries.map(e => {
+    if (e.hours == null) return { ...e, reg_hours: null, ot_hours: null }
     const hours = Math.round((Number(e.hours) || 0) * 100) / 100
     const reg   = Math.round(Math.min(hours, Math.max(0, regLeft)) * 100) / 100
     const ot    = Math.round((hours - reg) * 100) / 100
@@ -522,8 +798,9 @@ function calcOTBreakdown(entries: any[], dailyThreshold: number, alreadyWorked =
 }
 
 // The day's "current job": the job this tech mentioned most recently, used to
-// attach job-less texts ("fixed the head") and uncaptioned photos to the right
-// work without asking. Primary source: the day's submission entries (greatest
+// attach uncaptioned photos and supplies to the right work without asking.
+// Work-note entries use Unknown unless a job is supplied. Primary source for
+// this photo/supply fallback: the day's submission entries (greatest
 // last_mentioned_at stamp; legacy rows without stamps fall back to array order).
 // Fallback: the newest job-tagged gear photo — a photo captioned "4900" that
 // morning establishes the day's job before any hours text arrives.
@@ -596,107 +873,6 @@ async function getLastJobForDay(supabase: any, fromPhone: string, workDate: stri
   // job-scoped view (Reports, Job Reports, billing) at all; "Unknown" does,
   // which is the whole reason that job exists.
   return 'Unknown'
-}
-
-// Accumulate a day's texts into ONE entry per job: hours add (or replace, when
-// the parser marked the mention as a correction), descriptions join with "; ".
-// New entries with no job number inherit lastJob; if there's no job to inherit,
-// they're kept with job_number null and folded into the day's job as soon as
-// one is named (the "Which job?" answer, or a later text that names one).
-// Every entry touched this message gets a last_mentioned_at stamp — the source
-// of truth for getLastJobForDay. The parser-only replace_hours key never makes
-// it into the result (entries are rebuilt field-by-field).
-function mergeEntries(prevEntries: any[], newEntries: any[], lastJob: string | null, now: string): any[] {
-  const merged: any[] = prevEntries.map((e: any) => ({ ...e }))
-
-  const foldInto = (target: any, hours: number | null, desc: string, replaceHours: boolean) => {
-    if (hours != null) {
-      target.hours = replaceHours || !(Number(target.hours) > 0)
-        ? hours
-        : Math.round((Number(target.hours) + hours) * 100) / 100
-    }
-    const existingDesc = String(target.description || '').trim()
-    if (desc && !existingDesc.toLowerCase().includes(desc.toLowerCase())) {
-      target.description = existingDesc ? `${existingDesc}; ${desc}` : desc
-    }
-    target.last_mentioned_at = now
-  }
-
-  for (const raw of newEntries) {
-    // A job-number correction renames the existing entry rather than adding a
-    // second one under the new number — "actually that was 4760, not 9999".
-    const correctsFrom = String(raw.corrects_job_number || '').trim()
-    if (correctsFrom) {
-      const oldEntry = merged.find((e: any) => String(e.job_number || '').toLowerCase() === correctsFrom.toLowerCase())
-      if (oldEntry) {
-        const newJobNum = String(raw.job_number || '').trim()
-        const hours = Number(raw.hours) > 0 ? Number(raw.hours) : null
-        const desc = String(raw.description || '').replace(/\s+/g, ' ').trim()
-        // A real entry may already exist under the corrected number (e.g. the tech
-        // separately texted 4760 earlier) — fold the mistyped one into it rather
-        // than leaving two rows for what's really one job.
-        const target = newJobNum
-          ? merged.find((e: any) => e !== oldEntry && String(e.job_number || '').toLowerCase() === newJobNum.toLowerCase())
-          : null
-        if (target) {
-          foldInto(target, Number(oldEntry.hours) > 0 ? Number(oldEntry.hours) : null, String(oldEntry.description || '').trim(), false)
-          merged.splice(merged.indexOf(oldEntry), 1)
-          foldInto(target, hours, desc, !!raw.replace_hours)
-        } else {
-          if (newJobNum) oldEntry.job_number = newJobNum
-          foldInto(oldEntry, hours, desc, !!raw.replace_hours)
-        }
-        continue
-      }
-      // The "old" number wasn't found (e.g. from a prior day) — fall through so
-      // the new job number still gets recorded instead of silently dropped.
-    }
-
-    const jobNum = (raw.job_number || '').trim() || lastJob
-    const hours = Number(raw.hours) > 0 ? Number(raw.hours) : null
-    const desc = String(raw.description || '').replace(/\s+/g, ' ').trim()
-    const existing = jobNum
-      ? merged.find((e: any) => String(e.job_number || '').toLowerCase() === String(jobNum).toLowerCase())
-      : null
-    if (existing) {
-      foldInto(existing, hours, desc, !!raw.replace_hours)
-    } else {
-      merged.push({ job_number: jobNum || null, hours, description: desc, last_mentioned_at: now })
-    }
-  }
-
-  // ── Safety net: collapse any duplicate job numbers into one entry ──
-  // A job number can land on an entry several ways (direct match, a correction,
-  // an occasional LLM parsing quirk) — however it happens, two rows for the same
-  // job is never correct. Always combine down to one before doing anything else.
-  const byJob = new Map<string, any>()
-  const deduped: any[] = []
-  for (const e of merged) {
-    const key = e.job_number ? String(e.job_number).toLowerCase() : null
-    const prior = key ? byJob.get(key) : null
-    if (prior) {
-      foldInto(prior, Number(e.hours) > 0 ? Number(e.hours) : null, String(e.description || '').trim(), false)
-      if (String(e.last_mentioned_at || '') > String(prior.last_mentioned_at || '')) prior.last_mentioned_at = e.last_mentioned_at
-    } else {
-      deduped.push(e)
-      if (key) byJob.set(key, e)
-    }
-  }
-
-  // Fold still-unattributed work into the most recently mentioned job, if any —
-  // this is what turns yesterday's stored "fixed the head" plus today's "4900"
-  // answer into a single 4900 entry.
-  const withJob = deduped.filter((e: any) => e.job_number)
-  if (withJob.length > 0) {
-    const anchor = [...withJob].sort((a: any, b: any) =>
-      String(a.last_mentioned_at || '').localeCompare(String(b.last_mentioned_at || '')))[withJob.length - 1]
-    for (const orphan of deduped.filter((e: any) => !e.job_number)) {
-      foldInto(anchor, Number(orphan.hours) > 0 ? Number(orphan.hours) : null, String(orphan.description || '').trim(), false)
-    }
-    return withJob
-  }
-
-  return deduped
 }
 
 // Short ack + running day total — the reply for every accepted text now that the
@@ -794,7 +970,7 @@ Rules:
 - stated_time_out: "HH:MM" 24-hour if they said when they finished/left anywhere in the message — else null. A time range on a job ("4709 9 to 5") counts here too — extract the second time as stated_time_out, the same way "worked 4760 all day, in 7 out 5" would.
 - lunch_minutes: integer minutes if lunch mentioned ("lunch 30" → 30, "half hour lunch" → 30, "1/2 hour" → 30), 0 if explicitly no lunch ("no lunch", "worked through", "no break") — null if not mentioned at all
 - per_diem_location: hotel/location string if staying overnight, "none" if explicitly no per diem ("no PD", "no per diem", "going home", "nope", "no", "worked in the shop", "at the shop", "local", "not staying") — null if not mentioned at all
-- entries: [{job_number:"4-digit string or SHOP"|null, hours:number|null, description:"verbatim from message", replace_hours:boolean, corrects_job_number:"4-digit string"|null}] — only real job work. corrects_job_number: set this ONLY when the message says a job number already reported today was WRONG and gives the correct one ("actually that was 4760, not 9999", "wrong job, it's 4762 not 4761", "change 9999 to 4760", "meant 4760 not 9999") — corrects_job_number is the OLD/wrong number being replaced, job_number is the NEW/correct number. Leave hours and description null unless the message also restates new work/hours alongside the correction. Otherwise always null. If the message clearly describes work done but names NO job ("fixed the head this afternoon", "another 2 hours on the pump"), still return the entry with job_number null — the app attaches it to the day's current job. If the message names a job number but gives no work description and no hours ("job 4949", "end time 3:30 job 4949", "4760" on its own), still return an entry for that job_number with hours and description null — never drop a job-number mention just because nothing else came with it; the office fills in the rest. Only a message with NEITHER a job number NOR a work description — just times/lunch/PD, like "In 7:30" or "no lunch, no PD" — returns entries: []. replace_hours: true when the message restates the TOTAL/FINAL hours for a job already reported today, rather than describing more work done — this includes "actually that was 3hrs", "make that 6", "not 2, 3 hours", "I only worked 7hrs on 4760", "only 2hrs for 4862", "it was really 5", "should only be 4", "total was 6". The word "only" or a flat restated number tied to a specific job almost always means a correction, not new work. replace_hours: false ONLY for messages that clearly describe additional new work on top of what's already logged ("another 2 hrs", "plus 2 more on it", "did 2 more hours this afternoon"). Internal shop work with no customer job ("shop", "job shop", "shop work", "in the shop doing X") gets job_number "SHOP" (always uppercase). hours: the number ONLY if the worker explicitly stated hours for that specific job as a duration ("4760 6hrs", "3.5 hours on 4862") — otherwise null. A time range attached to a job ("4709 9 to 5", "4760 from 8 to 4") is NOT explicit hours — leave hours null even though it looks computable; do not subtract or compute anything yourself. Never estimate, guess, or split a shift total across jobs yourself, even if you know time_in/stated_time_out — the app does that math from the overall time bounds and lunch after parsing.
+- entries: [{job_number:"4-digit string or SHOP"|null, hours:number|null, description:"verbatim from message", replace_hours:boolean, corrects_job_number:"4-digit string"|null}] — only real job work. corrects_job_number: set this ONLY when the message says a job number already reported today was WRONG and gives the correct one ("actually that was 4760, not 9999", "wrong job, it's 4762 not 4761", "change 9999 to 4760", "meant 4760 not 9999") — corrects_job_number is the OLD/wrong number being replaced, job_number is the NEW/correct number. Leave hours and description null unless the message also restates new work/hours alongside the correction. Otherwise always null. If the message clearly describes work done but names NO job ("fixed the head this afternoon", "another 2 hours on the pump"), still return the full work description with job_number null and hours null unless explicitly given — it is kept under Unknown for office review. Never omit a description because the job or hours are missing. If the message names a job number but gives no work description and no hours ("job 4949", "end time 3:30 job 4949", "4760" on its own), still return an entry for that job_number with hours and description null — never drop a job-number mention just because nothing else came with it; the office fills in the rest. Only a message with NEITHER a job number NOR a work description — just times/lunch/PD, like "In 7:30" or "no lunch, no PD" — returns entries: []. replace_hours: true when the message restates the TOTAL/FINAL hours for a job already reported today, rather than describing more work done — this includes "actually that was 3hrs", "make that 6", "not 2, 3 hours", "I only worked 7hrs on 4760", "only 2hrs for 4862", "it was really 5", "should only be 4", "total was 6". The word "only" or a flat restated number tied to a specific job almost always means a correction, not new work. replace_hours: false ONLY for messages that clearly describe additional new work on top of what's already logged ("another 2 hrs", "plus 2 more on it", "did 2 more hours this afternoon"). Internal shop work with no customer job ("shop", "job shop", "shop work", "in the shop doing X") gets job_number "SHOP" (always uppercase). hours: the number ONLY if the worker explicitly stated hours for that specific job as a duration ("4760 6hrs", "3.5 hours on 4862") — otherwise null. A time range attached to a job ("4709 9 to 5", "4760 from 8 to 4") is NOT explicit hours — leave hours null even though it looks computable; do not subtract or compute anything yourself. Never estimate, guess, or split a shift total across jobs yourself, even if you know time_in/stated_time_out — missing job hours stay null for the worker or office to fill in, even when shift start and stop times are present.
 - supplies: [{job_number:"4-digit string", supply_name:string, quantity:number}] — materials/consumables used on a job. Trigger words are "supplies", "parts", or "supply" (any of these, plus obvious misspellings like "supplys"/"suplies"/"parts used" — this is a text message, expect typos), either as its own line/message or as a lead-in word before a list of items: "supplies brake cleaner x1, wire brushes x2 Job 4358", "parts 2 wire brushes", "PARTS: brake cleaner x1", or mixed in with hours ("4760 6hrs bearings, used 2 cans brake cleaner"). One item per line works exactly the same as several comma-separated on one line — parse every line that starts with a trigger word, and every comma-separated item after it, the same way. Quantity comes ONLY from an explicit count word/pattern at the item's edge — "x2", "2 cans", "two rolls", a bare leading count ("2 wire brushes") — default 1 if no count is given. supply_name is the item's full name MINUS only that count — keep everything else, including any part/model/catalog number, brand, spec, or color ("wire brush PN 4521", "3M 5200 sealant", "#44 red", "1/2 inch hose", "wire brushes 43622") verbatim, even if it's a number, EVEN IF it happens to look like a job number. A trailing/leading alphanumeric code stuck directly onto the item is a part number, not a quantity and not a job number — never drop it, never move it into job_number, and never truncate/reshape it to fit any format. E.g. "wire brush PN4521 x2" → supply_name "wire brush PN4521", quantity 2. "2 wire brushes" → supply_name "wire brushes", quantity 2. "2 Wire brushes 43622" → supply_name "wire brushes 43622", quantity 2, job_number "" (the trailing number isn't labeled as a job, so it stays part of the item — never invent or reshape a job_number from it). job_number is set ONLY when the message explicitly marks a number as the job — "Job 4358", "for 4760", "on job 4862" — a bare number with no such marker is part of the item name, full stop. If no job number is given with the supplies, use the job from the same message; empty string if no job mentioned at all (the app then falls back to whatever job the day's already on). Supplies are NOT job work — never create an entries item from a supplies phrase. The reverse also holds: a job's work description is not a supply. "4760 2hrs seals" or "6hrs bearings" describes the work done — extract supplies ONLY when the text presents them as materials used/consumed ("used 2 cans of brake cleaner", "supplies: wire brush x2", "grabbed a roll of tape"), never from a bare work description.
 - low_stock: [{item:string, job_number:"4-digit string"|null}] — set ONLY when the message signals an item is nearly or fully depleted: "last one/can/box/roll/tube/bottle/pair/bag", "running low", "almost out", "getting low", "down to the last one", "need to order more X". This is independent of whether the same item also appears in supplies (used X — supplies can be reported without being low, and a low item might not be phrased as "used" at all — e.g. "heads up, brake cleaner is down to one can" gets low_stock even though nothing was consumed just now). item is the item name, same style as supply_name (keep part/catalog numbers attached, strip only an explicit count). job_number only if explicitly marked as job for that message ("Job 4358") — otherwise null, never guessed.
 - is_help_request: true only if the entire message is a help request
@@ -839,32 +1015,112 @@ CONTEXT: This shift's start time is already known to be ${knownTimeIn}. If this 
   }
 
   const data = await res.json()
+  if (res.ok) countClaudeCall(data)
   const text = (data.content?.[0]?.text || '').trim()
   const jsonMatch = text.match(/\{[\s\S]*\}/)
   if (!jsonMatch) throw new Error(`No JSON in Claude response (${res.status}): ${text || JSON.stringify(data)}`)
   return JSON.parse(jsonMatch[0])
 }
 
+// A gap of this many days or more between two logged work days on a job is
+// shown in its "What Was Done" summary as a break (typically waiting on parts,
+// the vessel, or the customer). Ordinary weekends are at most 3-4 days.
+const JOB_SUMMARY_BREAK_DAYS = 7
+
+type WorkNote = { date: string; text: string }
+
+// Splits a job's dated notes (already sorted by date) into work periods,
+// starting a new period wherever the next logged day is JOB_SUMMARY_BREAK_DAYS
+// or more after the previous one. gapDays on each period after the first is the
+// number of days since the previous period's last logged day.
+function groupWorkPeriods(notes: WorkNote[]): { notes: WorkNote[]; gapDays: number }[] {
+  const dayNum = (ymd: string) => Math.round(Date.parse(ymd + 'T12:00:00Z') / 86400000)
+  const periods: { notes: WorkNote[]; gapDays: number }[] = []
+  for (const n of notes) {
+    const last = periods[periods.length - 1]
+    const gap = last ? dayNum(n.date) - dayNum(last.notes[last.notes.length - 1].date) : 0
+    if (!last || gap >= JOB_SUMMARY_BREAK_DAYS) periods.push({ notes: [n], gapDays: gap })
+    else last.notes.push(n)
+  }
+  return periods
+}
+
+// Days with nothing logged between two work days (Sep 17 -> Sep 28 is 10).
+function describeGap(gapDays: number): string {
+  const idle = gapDays - 1
+  if (idle < 14) return `${idle} days`
+  if (idle < 60) return `about ${Math.round(idle / 7)} weeks`
+  return `about ${Math.round(idle / 30)} months`
+}
+
+// Joins the per-period paragraphs with a "⏸ Break" line between each pair.
+// Job Reports renders any paragraph starting with ⏸ as a muted break marker.
+function assembleJobSummary(periodTexts: string[], gapDays: number[], breakReasons: (string | null)[]): string {
+  const parts: string[] = []
+  periodTexts.forEach((text, i) => {
+    if (i > 0) {
+      const raw = (breakReasons[i - 1] || '').trim().replace(/\.$/, '')
+      const reason = raw.charAt(0).toLowerCase() + raw.slice(1)
+      parts.push(`⏸ Break — no work logged for ${describeGap(gapDays[i])}${reason ? ` (${reason})` : ''}.`)
+    }
+    parts.push(text.trim())
+  })
+  return parts.join('\n\n')
+}
+
 // Condenses a job's raw timesheet-entry descriptions (which repeat themselves
 // constantly — "clean liners" logged by three different people across three
-// days) into a deduplicated bullet list for the Job Reports "What Was Done"
-// summary. Dates are given to Claude for its own ordering/context only — the
-// instruction is explicit that the OUTPUT must not include dates or names,
-// since the report already shows those separately.
-async function summarizeJobWork(descriptions: { date: string; text: string }[]): Promise<string> {
+// days) into prose for the Job Reports "What Was Done" summary, strictly in the
+// order the work was done. The notes are split into work periods at any gap of
+// JOB_SUMMARY_BREAK_DAYS+ days; Claude writes one paragraph per period and, only
+// if the notes say so, why work stopped. The break lines themselves are added
+// here, not by Claude, so they can't be dropped or reordered. Dates are given
+// to Claude for ordering only — the output has no dates or names, since the
+// report shows those separately.
+async function summarizeJobWork(descriptions: WorkNote[]): Promise<string> {
+  const periods = groupWorkPeriods(descriptions)
+
   const system = `You summarize marine engineering shop work logs for an internal job report.
 
-You'll be given a list of dated, raw text entries — informal notes texted in by different crew members about work done on one job, in chronological order. Multiple entries often describe the same ongoing task (e.g. "clean liners" logged three separate times as different people worked on it).
+You'll be given raw text entries — informal notes texted in by different crew members about work done on one job — grouped into numbered work PERIODS. Periods are separated by breaks of a week or more when no work was logged. Everything is in date order.
 
-Write one or two short paragraphs of flowing prose describing the work performed on this job, in the voice of a professional technician writing a job report — factual, technical, matter-of-fact, no fluff or marketing language. Merge duplicate/overlapping entries so each distinct task is described once, in the rough order the work progressed. Do NOT include dates, times, or who did the work — just what was done, written as continuous prose (not a bullet list, not a numbered list). Do not add commentary, headers, or a preamble — return only the paragraph(s) themselves.`
+For each period, write flowing prose describing the work performed, in the voice of a professional technician writing a job report — factual, technical, matter-of-fact, no fluff or marketing language. A short period is one paragraph. A long period should be split into several short paragraphs (separated by a blank line), starting a new one when the focus changes (e.g. moving on to a different engine block, or from shop work to work on the vessel) or roughly every week of work — never one wall of text.
 
-  const userContent = descriptions.map(d => `[${d.date}] ${d.text}`).join('\n')
+Stick strictly to what the notes say. Do not add units, measurements, part names, or conclusions that aren't in the notes, and don't generalize (if only engine A was worked on, don't say "all blocks").
+
+Ordering is the most important rule: describe the work STRICTLY in the chronological order it was logged. Never move something done later to earlier in the text. Merge entries that describe the same task on the same day or consecutive days (e.g. "clean liners" logged by three people), but if a task comes up again later (e.g. a head gasket leak found again after reassembly), describe it again at the point it happened.
+
+Do NOT include dates, times, or anyone's name (crew, office staff, or customer contacts) — just what was done, as continuous prose (not a bullet or numbered list). No commentary, headers, or preamble.
+
+For each break between periods, give a short reason ONLY if the notes around it actually state or clearly show why work stopped (e.g. waiting for parts, waiting for the vessel's tanks to be filled, parts shipped out). Otherwise use null — never guess.
+
+Answer by calling the job_summary tool, with exactly one "periods" item per period and one "break_reasons" item per break.`
+
+  const userContent = periods.map((p, i) =>
+    (i > 0 ? `--- BREAK ${i}: no work logged for ${p.gapDays} days ---\n` : '') +
+    `PERIOD ${i + 1}:\n` + p.notes.map(d => `[${d.date}] ${d.text}`).join('\n')
+  ).join('\n\n')
 
   const payload = JSON.stringify({
     model: 'claude-haiku-4-5-20251001',
-    max_tokens: 1024,
+    max_tokens: 3000,
     system,
-    messages: [{ role: 'user', content: userContent }]
+    messages: [{ role: 'user', content: userContent }],
+    // Forced tool call so the reply is always well-formed JSON — free-text JSON
+    // broke on the quotes and line breaks crew notes are full of.
+    tools: [{
+      name: 'job_summary',
+      description: 'Return the job summary, one paragraph per work period.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          periods: { type: 'array', items: { type: 'string' }, description: `Exactly ${periods.length} item(s), one per period, in order. Each item may contain several paragraphs separated by a blank line.` },
+          break_reasons: { type: 'array', items: { type: ['string', 'null'] }, description: `Exactly ${periods.length - 1} item(s): a short reason for each break if the notes state one, else null.` },
+        },
+        required: ['periods', 'break_reasons'],
+      },
+    }],
+    tool_choice: { type: 'tool', name: 'job_summary' },
   })
   const headers = {
     'x-api-key': Deno.env.get('ANTHROPIC_API_KEY')!,
@@ -884,9 +1140,16 @@ Write one or two short paragraphs of flowing prose describing the work performed
   }
 
   const data = await res.json()
-  const text = (data.content?.[0]?.text || '').trim()
-  if (!text) throw new Error('Empty response from Claude')
-  return text
+  countClaudeCall(data)
+  const parsed = (data.content || []).find((c: any) => c.type === 'tool_use')?.input
+  const periodTexts: string[] = Array.isArray(parsed?.periods) ? parsed.periods.map((t: any) => String(t || '')) : []
+  if (periodTexts.length !== periods.length || periodTexts.some(t => !t.trim())) {
+    console.error('summarizeJobWork: expected', periods.length, 'periods, got', periodTexts.length,
+      'stop_reason:', data.stop_reason, JSON.stringify(data.content || []).slice(0, 500))
+    throw new Error('Summary came back in an unexpected shape — click Refresh summary to try again')
+  }
+  const breakReasons: (string | null)[] = Array.isArray(parsed.break_reasons) ? parsed.break_reasons : []
+  return assembleJobSummary(periodTexts, periods.map(p => p.gapDays), breakReasons.map(r => (typeof r === 'string' ? r : null)))
 }
 
 // ── Main handler ──────────────────────────────────────────────────────────────
@@ -1065,22 +1328,45 @@ Deno.serve(async (req: Request) => {
 
       // App-triggered action — Job Reports' "What Was Done" section asks for a
       // fresh Claude-condensed summary of a job's timesheet_entries descriptions.
-      // Caches the result on the job row (work_summary + the entry count it was
-      // generated from) so the caller can skip regenerating when nothing's
-      // changed; this action always generates fresh when called.
+      // Whole-job summaries are cached on the job row (work_summary + the entry
+      // count it was generated from) so the caller can skip regenerating when
+      // nothing's changed; this action always generates fresh when called.
+      // With date_from and/or date_to (YYYY-MM-DD, inclusive) it summarizes only
+      // that range and returns it WITHOUT saving — a range summary must never
+      // overwrite the whole-job one.
+      // Dry run of the automatic supply check on an already-saved photo —
+      // reports what it would log, writes nothing. Used to test supply_items
+      // against real photos before auto_supply_from_photos is switched on.
+      if (json.action === 'identify_supply_photo') {
+        const { data: photo } = await supabase.from('gear_photos')
+          .select('id, storage_path, employee_id, work_date, job_id, note, photo_type').eq('id', json.photo_id).maybeSingle()
+        if (!photo) return jsonReply({ ok: false, error: 'photo not found' })
+        return jsonReply({ ok: true, ...(await autoLogSuppliesFromPhoto(supabase, { ...photo, photo_type: null }, { dryRun: true })) })
+      }
+
       if (json.action === 'summarize_job') {
-        const { data: entryRows, error: entriesError } = await supabase
+        const isYmd = (v: any) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+        const dateFrom = isYmd(json.date_from) ? json.date_from : null
+        const dateTo = isYmd(json.date_to) ? json.date_to : null
+        if ((json.date_from && !dateFrom) || (json.date_to && !dateTo)) {
+          return jsonReply({ ok: false, error: 'Invalid date range' })
+        }
+        let entriesQuery = supabase
           .from('timesheet_entries')
           .select('work_date, description')
           .eq('job_id', json.job_id)
-          .order('work_date', { ascending: true })
+        if (dateFrom) entriesQuery = entriesQuery.gte('work_date', dateFrom)
+        if (dateTo) entriesQuery = entriesQuery.lte('work_date', dateTo)
+        const { data: entryRows, error: entriesError } = await entriesQuery.order('work_date', { ascending: true })
         if (entriesError) return jsonReply({ ok: false, error: entriesError.message })
 
         const descriptions = (entryRows || [])
           .filter((e: any) => e.description?.trim())
           .map((e: any) => ({ date: String(e.work_date).substring(0, 10), text: e.description.trim() }))
         if (descriptions.length === 0) {
-          return jsonReply({ ok: false, error: 'No work descriptions logged for this job yet' })
+          return jsonReply({ ok: false, error: dateFrom || dateTo
+            ? 'No work descriptions logged for this job in the selected dates'
+            : 'No work descriptions logged for this job yet' })
         }
 
         let summary: string
@@ -1088,6 +1374,10 @@ Deno.serve(async (req: Request) => {
           summary = await summarizeJobWork(descriptions)
         } catch (err: any) {
           return jsonReply({ ok: false, error: err.message })
+        }
+
+        if (dateFrom || dateTo) {
+          return jsonReply({ ok: true, summary, entry_count: entryRows.length, date_from: dateFrom, date_to: dateTo })
         }
 
         const { error: updateError } = await supabase
@@ -1158,6 +1448,31 @@ Deno.serve(async (req: Request) => {
     const match = (byPhone || []).find((e: any) =>
       (e.phone && normalizePhone(e.phone) === fromPhone) || (e.whatsapp_phone && normalizePhone(e.whatsapp_phone) === fromPhone))
     if (match) { employeeId = match.id; employeeName = match.name }
+  }
+
+  // ── New-hire texting check (Jim, 2026-10-08) ──
+  // Some phones (VoIP numbers like magicJack) get the bot's texts but their own
+  // never reach Twilio, silently. employee-auth's send_phone_check texts a new
+  // hire "reply YES"; ANY plain text arriving from their Cell Number proves it
+  // works, so mark it here. A bare YES answering the check gets a thank-you and
+  // stops, instead of going to the timesheet parser. Separate query with errors
+  // ignored, so this can never break the employee lookup above.
+  if (employeeId && !isWhatsAppChannel) {
+    const { data: chk } = await supabase.from('employees')
+      .select('phone, phone_check_sent_at, phone_verified_at').eq('id', employeeId).maybeSingle()
+    if (chk && !chk.phone_verified_at && chk.phone && normalizePhone(chk.phone) === fromPhone) {
+      await supabase.from('employees').update({ phone_verified_at: new Date().toISOString() }).eq('id', employeeId)
+      // A "yes" could also answer a manual-entry confirmation (handled further
+      // down); if one is waiting, leave the yes for that.
+      const { data: pendingConfirm } = await supabase.from('timesheet_entries').select('id')
+        .eq('employee_id', employeeId).eq('confirmation_status', 'pending')
+        .not('confirmation_requested_at', 'is', null).limit(1)
+      if (chk.phone_check_sent_at && !(pendingConfirm && pendingConfirm.length) && mediaUrls.length === 0 &&
+          /^(yes|y|yep|yeah|ya|ok|okay|confirm(ed)?)[.!]*$/i.test(msgBody.trim())) {
+        const r =`Thanks${employeeName ? ' ' + employeeName.split(' ')[0] : ''}, texting works from this phone. Text your hours here any time (reply HELP for tips).`
+        return isTwilio ? twiML(r) : jsonReply({ reply: r })
+      }
+    }
   }
 
   // ── Phone directory request ──
@@ -1331,7 +1646,10 @@ Deno.serve(async (req: Request) => {
   // a photo captioned "day off" still gets saved as a photo below, and on a
   // known employee — an unrecognized number still needs a human to match it,
   // same as any other text from that number.
-  if (msgLower === 'day off' && mediaUrls.length === 0 && employeeId) {
+  // "day off pd" / "day off pd Lisbon" also claims per diem (2026-11-17) —
+  // see dayOff.js; anything else after "day off" falls through as before.
+  const dayOff = mediaUrls.length === 0 && employeeId ? parseDayOffText(msgBody) : null
+  if (dayOff) {
     const { data: existingApproved } = await supabase
       .from('timesheet_entries').select('id')
       .eq('employee_id', employeeId).eq('work_date', today).eq('is_day_off', true)
@@ -1340,8 +1658,16 @@ Deno.serve(async (req: Request) => {
       .from('sms_submissions').select('id')
       .eq('employee_id', employeeId).eq('work_date', today).eq('is_day_off', true)
       .in('status', ['submitted', 'collecting']).limit(1)
+    // Worked hours already approved today: a day off would pay per diem twice.
+    const { data: workedRows } = await supabase
+      .from('timesheet_entries').select('hours, is_day_off, is_stat_pay')
+      .eq('employee_id', employeeId).eq('work_date', today)
+    const workedHours = (workedRows || []).filter((e: any) => !e.is_day_off && !e.is_stat_pay)
+      .reduce((t: number, e: any) => t + (Number(e.hours) || 0), 0)
     let r: string
-    if (existingApproved && existingApproved.length > 0) {
+    if (workedHours > 0) {
+      r = `You already have ${workedHours} hours approved for ${friendlyDate(today)}, so it can't be a day off. Contact the office if that's wrong.`
+    } else if (existingApproved && existingApproved.length > 0) {
       r = `Already marked ${friendlyDate(today)} as a day off${employeeName ? ', ' + employeeName.split(' ')[0] : ''}.`
     } else if (existingPending && existingPending.length > 0) {
       r = `Already sent that in — the office still needs to approve ${friendlyDate(today)} as a day off.`
@@ -1349,11 +1675,13 @@ Deno.serve(async (req: Request) => {
       const { error } = await supabase.from('sms_submissions').insert({
         from_phone: fromPhone, employee_id: employeeId, work_date: today,
         entries: [], status: 'submitted', is_day_off: true,
+        per_diem_location: dayOff.perDiemLocation,
         raw_messages: [{ text: msgBody, direction: 'in', ts: new Date().toISOString() }],
       })
+      const withPD = dayOff.perDiemLocation !== 'none' ? ', with per diem' : ''
       r = error
         ? `Couldn't save that — contact the office if this keeps happening.`
-        : `Got it${employeeName ? ' ' + employeeName.split(' ')[0] : ''} — sent ${friendlyDate(today)} in to the office as a day off.`
+        : `Got it${employeeName ? ' ' + employeeName.split(' ')[0] : ''} — sent ${friendlyDate(today)} in to the office as a day off${withPD}.`
     }
     return isTwilio ? twiML(r) : jsonReply({ reply: r })
   }
@@ -1497,6 +1825,17 @@ Deno.serve(async (req: Request) => {
       mediaUrls.map(url => savePhotoToStorage(supabase, url, employeeId, fromPhone, today, photoContext, jobId, note, (isLowStockCaption || isSupplyCaption) ? 'supply' : null))
     )
 
+    // Recognise known consumables in the photo and log them to the job — in
+    // the background, so the tech's reply isn't held up by the Claude call.
+    const autoSupplyPhotos = saved.filter(r => r !== null).map(r => ({
+      id: r!.id, storage_path: r!.path, employee_id: employeeId, work_date: today, job_id: jobId,
+      note, photo_type: (isLowStockCaption || isSupplyCaption) ? 'supply' : null,
+    }))
+    if (jobId && employeeId && autoSupplyPhotos.length > 0) {
+      // @ts-ignore — EdgeRuntime is a Supabase/Deno Deploy global for background tasks, not in the standard lib types.
+      EdgeRuntime.waitUntil(Promise.all(autoSupplyPhotos.map(p => autoLogSuppliesFromPhoto(supabase, p))))
+    }
+
     const firstName = (employeeName || '').split(' ')[0] || ''
 
     if (isLowStockCaption) {
@@ -1558,11 +1897,19 @@ Deno.serve(async (req: Request) => {
   // vesselFilter "4926.  5hrs tech work", matched no vessel, and replied "No
   // open jobs found" — silently dropping the whole report before it ever
   // reached Claude. Confirmed in production, Jim Jardine, 2026-08-27.
-  const isJobsRequest = msgLower === 'jobs'
-    || (msgLower.startsWith('jobs ') && !/^\d/.test(msgLower.slice(5).trim()))
+  //
+  // Other ways of asking for the whole list, taken only as the entire text:
+  // "job", "job number(s)", "job #", "job list", "list jobs", "open jobs".
+  // Bare "job" used to reach Claude and get tacked onto the day's job note,
+  // and "jobs number" was read as a boat called "number" (Jim, 2026-10-28).
+  const isJobsListPhrase = /^(?:list\s+)?(?:open\s+)?jobs?(?:\s*(?:numbers?|nums?|no\.?s?|#s?|list))?[\s?.!]*$/.test(msgLower)
+  // "job <boat>" searches boats the same as "jobs <boat>" (Jim, 2026-10-28:
+  // "job res" got tacked onto his job note instead of finding Resolute etc.).
+  const boatSearch = (msgLower.match(/^jobs?\s+(.+)$/)?.[1] ?? '').replace(/[\s?.!]+$/, '').trim()
+  const isJobsRequest = isJobsListPhrase || (boatSearch !== '' && !/^\d/.test(boatSearch))
   if (isJobsRequest) {
     // Extract vessel name filter if present (e.g., "jobs wave master")
-    const vesselFilter = msgLower === 'jobs' ? null : msgLower.slice(5).trim()
+    const vesselFilter = isJobsListPhrase ? null : boatSearch
 
     // vessel name lives on the vessels table — join it (inner join when filtering so
     // non-matching and no-vessel jobs drop out)
@@ -1580,15 +1927,16 @@ Deno.serve(async (req: Request) => {
     if (openJobs && openJobs.length > 0) {
       let r: string
       if (vesselFilter) {
-        // JOBS <boat>: one job per line with its description
-        const boatName = openJobs[0]?.vessels?.name || vesselFilter
-        const detail = openJobs
-          .map((j: any) => {
-            const d = j.description ? j.description.replace(/\s+/g, ' ').trim() : ''
-            return `${j.job_number}${d ? ' — ' + d : ''}`
-          })
-          .join('\n')
-        r = `${boatName} jobs:\n${detail}`
+        // JOBS <boat>: one job per line with its description, under each
+        // matching boat's name (a search like "res" can match several boats)
+        const byBoat: Record<string, string[]> = {}
+        for (const j of openJobs as any[]) {
+          const d = j.description ? j.description.replace(/\s+/g, ' ').trim() : ''
+          ;(byBoat[j.vessels?.name || vesselFilter] ||= []).push(`${j.job_number}${d ? ' — ' + d : ''}`)
+        }
+        r = Object.keys(byBoat).sort((a, b) => a.localeCompare(b))
+          .map((n) => `${n} jobs:\n${byBoat[n].join('\n')}`)
+          .join('\n\n')
       } else {
         // bare JOBS: numbers grouped by boat, one line each, Shop last
         const groups: Record<string, string[]> = {}
@@ -1608,7 +1956,7 @@ Deno.serve(async (req: Request) => {
       return isTwilio ? twiML(r) : jsonReply({ reply: r })
     }
     // vesselFilter matched no real vessel — the digit-prefix guard above only
-    // catches "jobs 4926...", not every phrasing a report could start with
+    // catches "jobs 4926..." / "job 4760 ...", not every phrasing a report could start with
     // ("Jobs done today, 4760 6hrs...", a typo'd "jobs shop 6hrs..."). Rather
     // than keep enumerating patterns, treat a non-match as proof this was
     // never really a JOBS command and let it fall through to Claude instead
@@ -1703,34 +2051,15 @@ Deno.serve(async (req: Request) => {
   // recomputed from the real (much longer) shift.
   const knownTimeIn = submission?.time_in ? friendlyTime(submission.time_in.substring(0, 5)) : null
 
+  let parseFailed = false
   try {
     parsed = await parseWithClaude(msgBody, today, parseContext, knownTimeIn)
   } catch (_e) {
     console.error('parseWithClaude failed:', _e instanceof Error ? _e.message : String(_e))
-    const r = "Couldn't read that one. Reply HELP for the format, or text the office directly."
-    // Safety net for the exact failure mode that left Aidan Gardin's text
-    // (2026-09-02) totally unanswered: parseWithClaude only reaches this
-    // catch after burning real time on retries, and a slow-enough Anthropic
-    // outage can still eat Twilio's ~15s webhook window even with the
-    // shortened backoff above — at which point Twilio delivers nothing no
-    // matter what this function returns (confirmed that day: this function
-    // completed and returned a valid TwiML reply, but the tech never
-    // received it). Fires a second, independent reply through Twilio's
-    // outbound REST API — decoupled from this response's timing entirely —
-    // so a genuine timeout doesn't leave the tech in total silence.
-    // Backgrounded via waitUntil so it can't delay the response we're
-    // already about to send; occasionally doubling up this one fallback
-    // message is a far better failure mode than the tech hearing nothing.
-    if (isTwilio && fromPhone) {
-      const to = toWhatsAppE164(fromPhone)
-      const sendSafetyNet = async () => {
-        const result = isWhatsAppChannel ? await sendTwilioWhatsApp(to, r) : await sendTwilioSMS(to, r)
-        if (!result.ok) console.error('safety-net send failed:', result.error)
-      }
-      // @ts-ignore — EdgeRuntime is a Supabase/Deno Deploy global for background tasks, not in the standard lib types.
-      EdgeRuntime.waitUntil(sendSafetyNet())
-    }
-    return isTwilio ? twiML(r) : jsonReply({ reply: r })
+    // Parsing trouble must not cost the worker their note. Keep the original
+    // message as an incomplete entry and let the office supply missing fields.
+    parseFailed = true
+    parsed.entries = [unparsedWorkEntry(msgBody)]
   }
 
   if (parsed.is_help_request) {
@@ -1848,11 +2177,11 @@ Deno.serve(async (req: Request) => {
 
     // ── Merge entries ──
     // One entry per job per day: hours accumulate (or replace, for corrections),
-    // descriptions join. A text with no job number attaches to the day's current job.
+    // descriptions join. Work without a supplied job is kept under Unknown.
     const lastJob = await getLastJobForDay(supabase, fromPhone, workDate, submission, employeeId)
     const prevEntries: any[] = submission?.entries || []
     const mergeStamp = new Date().toISOString()
-    let allEntries: any[] = mergeEntries(prevEntries, parsed.entries || [], lastJob, mergeStamp)
+    let allEntries: any[] = mergeEntries(prevEntries, parsedWorkEntries(parsed, msgBody), mergeStamp)
 
     // Supplies accumulate across texts the same way entries do. If no job number was
     // given with a supply, attribute it to the first job we know about for the day.
@@ -1880,16 +2209,27 @@ Deno.serve(async (req: Request) => {
     // later in the day overrides whatever was stored (or defaulted) earlier.
     // Silent default, same philosophy as lunch/PD — a tech who doesn't mention a
     // start time almost always started around 7; the office corrects the exceptions.
-    // Only applies when there's actual work logged for the day — an "off, zero
-    // hours" text has no entries at all, and defaulting to 7am there produced a
-    // nonsensical "Got it — in 7am" reply for a day the tech said they didn't work.
-    const mergedTimeIn    = parsed.time_in
+    // Only applies when there are supplied hours. A note without hours keeps
+    // its start time blank too; it is an incomplete record for office review.
+    const rawTimeIn       = parsed.time_in
                           ?? (submission?.time_in ? submission.time_in.substring(0, 5) : null)
-                          ?? (allEntries.length > 0 ? '07:00' : null)
-    const mergedStatedOut = parsed.stated_time_out
+                          ?? (allEntries.some((e: any) => Number(e.hours) > 0) ? '07:00' : null)
+    const rawStatedOut    = parsed.stated_time_out
                           ?? (submission?.stated_time_out ? submission.stated_time_out.substring(0, 5) : null)
     const mergedLunch     = parsed.lunch_minutes != null ? parsed.lunch_minutes
                           : (submission?.lunch_minutes != null ? submission.lunch_minutes : null)
+    // Fix an AM/PM slip ("out 4" → 04:00) before anything derives hours or OT
+    // from these times, and tell the tech in the reply (ampmFix.changed).
+    const explicitHours   = allEntries.reduce((s: number, e: any) => s + (Number(e.hours) || 0), 0)
+    // A tech who actually typed "am" ("out 3am") meant it — leave that to the
+    // existing after-midnight warning below instead of overruling them.
+    const saidAm          = /\d\s*a\.?m\b/i.test(msgBody)
+    const ampmCandidate   = fixShiftAmPm(rawTimeIn, rawStatedOut, explicitHours, mergedLunch || 0)
+    const ampmFix         = ampmCandidate.changed === 'out' && saidAm
+                          ? { time_in: rawTimeIn, time_out: rawStatedOut, changed: null }
+                          : ampmCandidate
+    const mergedTimeIn    = ampmFix.time_in
+    const mergedStatedOut = ampmFix.time_out
     // Claude is told to return lowercase "none" but occasionally capitalizes
     // it like normal English ("None") — canonicalize here so every downstream
     // check that compares against the exact string 'none' keeps working,
@@ -1927,59 +2267,9 @@ Deno.serve(async (req: Request) => {
       ))
     }
 
-    // If any entry has no hours but we have start + end times, infer hours from the time bounds.
-    // Common case: "worked on 4760 all day" — hours are null but times tell us how long.
-    const nullHoursEntries = allEntries.filter((e: any) => !e.hours || Number(e.hours) === 0)
-    if (nullHoursEntries.length > 0 && mergedTimeIn && mergedStatedOut) {
-      const boundedHours = (timeToMins(mergedStatedOut) - timeToMins(mergedTimeIn) - (mergedLunch || 0)) / 60
-      const knownHours   = allEntries.reduce((s: number, e: any) => { const h = Number(e.hours); return h > 0 ? s + h : s }, 0)
-      const remaining    = Math.max(0, Math.round((boundedHours - knownHours) * 100) / 100)
-      const each         = Math.round((remaining / nullHoursEntries.length) * 100) / 100
-      allEntries = allEntries.map((e: any) =>
-        (!e.hours || Number(e.hours) === 0) ? { ...e, hours: each } : e
-      )
-    }
-
-    // Single job for the whole day + known shift bounds: the job's hours MUST equal the
-    // bounded elapsed time. Claude sometimes fills entries[].hours from a bare time range on
-    // the job itself ("4709 9 to 5" -> hours: 8, the raw span) despite being told not to —
-    // recompute from the bounds rather than trust that number, since there's no ambiguity
-    // to preserve when there's only one job.
-    //
-    // Only allowed to run the FIRST time on an entry the current message didn't just create
-    // or touch itself (last_mentioned_at === mergeStamp) — otherwise a later, unrelated
-    // message that happens to complete the shift bounds while only one job is known SO FAR
-    // (more may still be coming) would silently overwrite that job's already-correct,
-    // explicitly-stated hours with the full shift span. Real incident: Cory's "Shop 1hr"
-    // silently became "Shop 8hrs" the instant he texted his out-time, before he'd texted his
-    // second job — which then showed as all OT once given (2026-08-26).
-    //
-    // Once an entry HAS been bounds-derived this way, _hours_from_bounds keeps it re-syncing
-    // on later bounds-only corrections too ("actually lunch was only 30 min") — that's a real,
-    // separate, intended behavior (a lone job's hours track the shift bounds once derived from
-    // them) and gating purely on last_mentioned_at would have broken it.
-    // Same-message variant of the above: a tech states explicit hours AND full time
-    // bounds together in one message and the two don't agree (e.g. "4760 6hrs, in 7,
-    // out 3:30" — bounds say 8). Bounds still win here (Claude's stated number is often
-    // itself just the raw span, per the note above — there's no reliable way to tell
-    // "genuinely stated" from "computed from the range" at this point), but silently
-    // trusting bounds with no visibility was the original 2026-08-08 concern — flag a
-    // real mismatch to the office instead of swallowing it. Only checked on first touch
-    // (this message), not on a later _hours_from_bounds re-sync (e.g. a lunch
-    // correction), since that re-sync is intended behavior and would false-positive here.
-    let hoursBoundsMismatch: { stated: number; bounds: number } | null = null
-    if (allEntries.length === 1 && mergedTimeIn && mergedStatedOut &&
-        (allEntries[0].last_mentioned_at === mergeStamp || allEntries[0]._hours_from_bounds)) {
-      const firstTouch = allEntries[0].last_mentioned_at === mergeStamp
-      const statedHours = Number(allEntries[0].hours) || 0
-      const boundedHours = Math.round(((timeToMins(mergedStatedOut) - timeToMins(mergedTimeIn) - (mergedLunch || 0)) / 60) * 100) / 100
-      if (boundedHours > 0) {
-        if (firstTouch && statedHours > 0 && Math.abs(statedHours - boundedHours) > 0.1) {
-          hoursBoundsMismatch = { stated: statedHours, bounds: boundedHours }
-        }
-        allEntries = [{ ...allEntries[0], hours: boundedHours, _hours_from_bounds: true }]
-      }
-    }
+    // Job hours are supplied durations, not a share of the shift inferred here.
+    // Incomplete notes stay null, and explicit durations must never be replaced
+    // by shift bounds. The existing delta check exposes any mismatch for review.
 
     // ── Calculate time_out from hours + lunch ──
     const totalHours = allEntries.reduce((s: number, e: any) => s + (Number(e.hours) || 0), 0)
@@ -2065,7 +2355,7 @@ Deno.serve(async (req: Request) => {
     const hasUnattributedWork = allEntries.some((e: any) => !e.job_number)
 
     // Fields the office will need to fill in (shown in review screen)
-    flags = []
+    flags = parseFailed ? ['text kept as written — needs office review'] : []
 
     // ── Decide ──
     // The bot records quietly: job number and PD are never asked about — they default
@@ -2113,7 +2403,7 @@ Deno.serve(async (req: Request) => {
 
     if (nextStatus === 'submitted' && !reply) {
       if (allEntries.some((e: any) => !(Number(e.hours) > 0))) {
-        flags.push('job hours missing — need total hours or an out time')
+        flags.push('job hours missing — the office will check')
       }
       reply = daySummaryReply(firstName, touchedEntriesWithOT, totalHours, totalOTHours, mergedTimeIn, flags, unknownJobs, allEntriesWithOT.length, deltaMinutes)
     }
@@ -2122,13 +2412,12 @@ Deno.serve(async (req: Request) => {
     // employee-not-found, or the day summary) — a mistyped am/pm on the out time
     // is worth flagging no matter what else this reply is about, and the ask
     // branches above return early before ever reaching daySummaryReply.
-    if (midnightOutWarning && mergedStatedOut && reply) {
+    if (ampmFix.changed && reply) {
+      const fixedTo = ampmFix.changed === 'in' ? mergedTimeIn! : mergedStatedOut!
+      reply += `\nTook your time ${ampmFix.changed} as ${friendlyTime(fixedTo)}. If that's wrong, text the right time.`
+    } else if (midnightOutWarning && mergedStatedOut && reply) {
       reply += `\nHeads up — your out time (${friendlyTime(mergedStatedOut)}) is after midnight. Did you mean pm?`
     }
-    if (hoursBoundsMismatch && reply) {
-      reply += `\nHeads up — you said ${hoursBoundsMismatch.stated}hrs but your in/out times work out to ${hoursBoundsMismatch.bounds}hrs. Logged ${hoursBoundsMismatch.bounds}hrs — reply to correct if that's wrong.`
-    }
-
     // ── Save/update submission ──
     const prevMsgs: any[] = submission?.raw_messages || []
     const allMsgs = [

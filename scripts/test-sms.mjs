@@ -29,7 +29,19 @@ const EDGE_URL      = 'https://wgjuflwbkmgirhqoqfgp.supabase.co/functions/v1/sms
 const SUPABASE_URL  = 'https://wgjuflwbkmgirhqoqfgp.supabase.co'
 const ANON_KEY      = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndnanVmbHdia21naXJocW9xZmdwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc2MDc0NDUsImV4cCI6MjA5MzE4MzQ0NX0.f-rMGgTZhnlCPhvNTKFU6TzWsVM-d298tfShHte1Nk4'
 const TEST_PHONE    = '9990000099'  // "Test Tech" — seeded in employees table, role=technician
-const RUN_ID        = Date.now().toString().slice(-6)  // unique per run for multi-scenario isolation
+
+// No tests in production (Jim, 2026-10-06): these scenarios write SMS Review
+// rows that the office sees, and the "Test Tech" fixture was removed from the
+// live database. The bot isn't deployed to the dev project yet, so until it is,
+// this suite only runs with Jim's explicit OK for that run.
+if (process.env.ALLOW_PROD_SMS_TEST !== 'yes-jim-approved') {
+  console.error('Refusing to run: this suite targets the LIVE bot and database, and tests no longer run in production.')
+  console.error('It needs the sms-timesheet bot deployed to the dev project first (Security Phase 1 prep).')
+  console.error("For a one-off run with Jim's OK: ALLOW_PROD_SMS_TEST=yes-jim-approved node scripts/test-sms.mjs ...")
+  process.exit(1)
+}
+
+const RUN_ID       = Date.now().toString().slice(-6)  // unique per run for multi-scenario isolation
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -253,9 +265,12 @@ await scenario('day off keyword', TEST_PHONE, [
   ['Day off', ['Got it Test', 'day off']],
 ])
 await cleanupTestTech()
-await scenario('day off keyword — already marked', TEST_PHONE, [
+// Since 2026-09-03 "day off" goes to SMS Review first, so a repeat before the
+// office approves gets the "still needs to approve" reply, not "Already marked"
+// (that one only comes once the day off is approved into timesheet_entries).
+await scenario('day off keyword — already sent', TEST_PHONE, [
   ['day off', ['Got it Test', 'day off']],
-  ['day off', ['Already marked', 'day off']],
+  ['day off', ['Already sent that in', 'still needs to approve', 'day off']],
 ])
 
 // 4. Day-start in-time only: acknowledged, never asks which job
@@ -431,6 +446,15 @@ await cleanupTestTech()
 await scenario('midnight out time warning', phone(42), [
   ['This is Test. 4760 2hrs pump, in 7, out 3am, lunch 30', ['after midnight', 'mean pm']],
   ['ts', ['after midnight']],
+])
+
+// 18c-2. A bare "out 4" that the parser reads as 04:00 (phone/typing slip)
+// is flipped to 4pm before hours/OT are worked out, and the reply says so.
+// ~40 of these were hand-fixed in SMS Review Aug 17 – Oct 5 2026.
+await cleanupTestTech()
+await scenario('am/pm slip on out time is fixed', phone(48), [
+  ['This is Test. 4760 pump, in 7, out 4, lunch 30', [{ absent: 'after midnight' }]],
+  ['ts', ['Out 4pm', { absent: 'Out 4am' }]],
 ])
 
 // 18d. Same-message variant of 18b/18c: a tech states explicit hours AND full
@@ -611,8 +635,9 @@ await scenario('photo tagging', phone(32), [
 // Jardine, 2026-08-28 ("sent a photo... no record of it showed up in the
 // conversation log"). Checked against the still-open submission from the
 // scenario above (a job report was already logged on this phone, so there's
-// something to attach the photo message to).
-{
+// something to attach the photo message to). Only runs when 'photo tagging'
+// did — on a filtered run it had nothing to check and always "failed".
+if (!filters || filters.some(f => 'photo tagging'.includes(f))) {
   console.log(`\n▶ photo logged in conversation`)
   const subRes = await fetch(
     `${SUPABASE_URL}/rest/v1/sms_submissions?from_phone=eq.${phone(32)}&select=raw_messages&order=updated_at.desc&limit=1`,

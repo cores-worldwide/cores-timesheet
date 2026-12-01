@@ -1,14 +1,17 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../supabaseClient'
+import { dayOffResendPatch, perDiemLocationOrNone } from '../utils/dayOff'
 import { payWeekRange } from '../utils/statPay'
 import { computeOTMap } from '../utils/otCalc'
 import { fmtHours } from '../utils/format'
-import { fetchDailyOTContext, computeDailyOTSplit, computeSubmissionTiming } from '../utils/entrySave'
-import { uploadGearPhoto } from '../utils/media'
+import { draftEntries } from '../utils/draftEntries'
+import { fetchDailyOTContext, computeDailyOTSplit, computeSubmissionTiming, fixShiftAmPm, amPmFixNote } from '../utils/entrySave'
+import { addTechPhotos } from '../utils/media'
+import { openOfficeNote, daysWaitingOnTech } from '../utils/officeNotes'
 import JobPicker from './JobPicker'
-import MediaThumb from '../components/MediaThumb'
-import MediaViewer from '../components/MediaViewer'
+import AutoGrowTextarea from './AutoGrowTextarea'
+import PhotoEditSheet, { PhotoThumbs } from './PhotoEditSheet'
 import './employee.css'
 
 const blankDraftLine = () => ({ job_id: '', hours: '', description: '' })
@@ -34,8 +37,6 @@ const fmtTimeShort = (t) => {
   return `${h12}:${String(m).padStart(2, '0')} ${period}`
 }
 
-const gearPhotoUrl = (path) => supabase.storage.from('gear-photos').getPublicUrl(path).data.publicUrl
-
 export default function EmployeeHome({ employee }) {
   const navigate = useNavigate()
   const [weekStart, setWeekStart] = useState(() => payWeekRange(todayYMD())[0])
@@ -55,15 +56,28 @@ export default function EmployeeHome({ employee }) {
   const [draftLines, setDraftLines] = useState([blankDraftLine()])
   const [supplyLines, setSupplyLines] = useState([blankSupplyLine()])
   const [savingLog, setSavingLog] = useState(false)
+  const [closingLog, setClosingLog] = useState(false)
+  const [amPmNote, setAmPmNote] = useState('')
   // Keyed by work_date so an in-flight autosave for a day that's no longer
   // open (the tech already swiped to another day) can't get corrupted by
   // openLog() resetting shared refs out from under it.
   const daySubIdsRef = useRef({})
   const insertLocksRef = useRef({})
+  const saveQueuesRef = useRef({})
   const baseEntriesRef = useRef({})
+  // Days with an unanswered office note, across ALL weeks — shown as a banner
+  // at the top so a note can't be missed (Jim, 2026-11-17).
+  const [waitingDays, setWaitingDays] = useState([])
+  const [officeReplyDrafts, setOfficeReplyDrafts] = useState({})
+  const [answeringNote, setAnsweringNote] = useState(null)
+  const scrollToDayRef = useRef(null)
   const [markingDayOffFor, setMarkingDayOffFor] = useState(null)
+  // Day Off opens a small per diem box on that day first (2026-11-17).
+  const [dayOffFormFor, setDayOffFormFor] = useState(null)
+  const [dayOffPD, setDayOffPD] = useState('')
   const [noteFor, setNoteFor] = useState(null)
   const [noteDraft, setNoteDraft] = useState('')
+  const [editingNote, setEditingNote] = useState(false)
   const [savingNote, setSavingNote] = useState(false)
   const [photos, setPhotos] = useState([])
   const [photoFor, setPhotoFor] = useState(null)
@@ -104,6 +118,11 @@ export default function EmployeeHome({ employee }) {
       .neq('status', 'approved').eq('is_stat_grant', false)
       .order('updated_at', { ascending: false })
     setSubmissions(subs || [])
+    const { data: openSubs } = await supabase.schema('Cores').from('sms_submissions')
+      .select('id, work_date, status, raw_messages')
+      .eq('employee_id', employee.id).eq('is_stat_grant', false)
+      .in('status', ['submitted', 'collecting'])
+    setWaitingDays(daysWaitingOnTech(openSubs))
     const { data: gp } = await supabase.schema('Cores').from('gear_photos')
       .select('*').eq('employee_id', employee.id)
       .gte('work_date', weekStart).lte('work_date', weekEnd)
@@ -127,6 +146,43 @@ export default function EmployeeHome({ employee }) {
     const top = el.getBoundingClientRect().top + window.scrollY - headerH - 12
     window.scrollTo({ top: Math.max(0, top) })
   }, [loading])
+
+  // After a banner tap switches week, scroll to that day once it has loaded.
+  useEffect(() => {
+    if (loading || !scrollToDayRef.current) return
+    const el = document.getElementById(`day-${scrollToDayRef.current}`)
+    if (!el) return
+    scrollToDayRef.current = null
+    const headerH = document.querySelector('.emp-header')?.offsetHeight || 0
+    window.scrollTo({ top: Math.max(0, el.getBoundingClientRect().top + window.scrollY - headerH - 12), behavior: 'smooth' })
+  }, [loading, submissions])
+
+  function goToDay(ymd) {
+    scrollToDayRef.current = ymd
+    const ws = payWeekRange(ymd)[0]
+    if (ws === weekStart) setSubmissions(s => [...s]) // same week: re-run the scroll effect
+    else setWeekStart(ws)
+  }
+
+  // Answers the office's note from the app: adds the tech's reply (or a plain
+  // "fixed it") to the same conversation Niki sees in SMS Review, and puts a
+  // day that was waiting on a reply back in her normal queue.
+  async function answerOfficeNote(sub) {
+    setAnsweringNote(sub.id)
+    setError('')
+    const reply = (officeReplyDrafts[sub.id] || '').trim()
+    const { data: fresh, error: readErr } = await supabase.schema('Cores').from('sms_submissions')
+      .select('raw_messages, status').eq('id', sub.id).single()
+    if (readErr || !fresh) { setError(readErr?.message || 'Could not load this day'); setAnsweringNote(null); return }
+    const text = reply ? `Reply from the app: ${reply}` : '✓ Done — fixed it (from the app)'
+    const update = { raw_messages: [...(fresh.raw_messages || []), { ts: new Date().toISOString(), text, direction: 'in' }], updated_at: new Date().toISOString() }
+    if (fresh.status === 'collecting') { update.status = 'submitted'; update.pending_questions = [] }
+    const { error: err } = await supabase.schema('Cores').from('sms_submissions').update(update).eq('id', sub.id)
+    if (err) setError(err.message)
+    else setOfficeReplyDrafts(d => { const n = { ...d }; delete n[sub.id]; return n })
+    await load({ silent: true })
+    setAnsweringNote(null)
+  }
 
   useEffect(() => {
     supabase.schema('Cores').from('jobs').select('id, job_number, description, vessels(name)').order('job_number').then(({ data }) => setJobs(data || []))
@@ -153,6 +209,7 @@ export default function EmployeeHome({ employee }) {
   const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i))
 
   function openLog(ymd) {
+    setAmPmNote('')
     const daySub = submissions.find(s => s.work_date === ymd)
     // No pending sub but the day already has approved hours (submissions
     // excludes status='approved', see load()) — prefill from what's already on
@@ -183,8 +240,11 @@ export default function EmployeeHome({ employee }) {
   // everything else instead of going straight to Timesheets. Reuses an
   // existing day-off row for this date if one's already there (e.g. a prior
   // rejected request) rather than piling up duplicates.
-  async function markDayOff(ymd) {
-    if (!confirm('Send today in as a day off? The office will review it.')) return
+  // perDiemLocation: what the tech typed in the per diem box ("none" or
+  // hotel / city, same as a work day); blank means none. Techs on the road
+  // claim per diem on a day off this way (Jim, 2026-11-17).
+  async function markDayOff(ymd, perDiemLocation = '') {
+    const pdLocation = perDiemLocationOrNone(perDiemLocation)
     setMarkingDayOffFor(ymd)
     setError('')
     const { data: existing } = await supabase.schema('Cores').from('sms_submissions')
@@ -192,14 +252,16 @@ export default function EmployeeHome({ employee }) {
       .order('updated_at', { ascending: false }).limit(1).maybeSingle()
     const { error } = existing
       ? await supabase.schema('Cores').from('sms_submissions')
-          .update({ status: 'submitted', updated_at: new Date().toISOString() }).eq('id', existing.id)
+          .update({ ...dayOffResendPatch(pdLocation), updated_at: new Date().toISOString() }).eq('id', existing.id).neq('status', 'approved')
       : await supabase.schema('Cores').from('sms_submissions').insert({
           from_phone: 'mobile-app', employee_id: employee.id, work_date: ymd,
-          entries: [], status: 'submitted', is_day_off: true,
+          entries: [], status: 'submitted', is_day_off: true, per_diem_location: pdLocation,
         })
     if (error) { setError(error.message); setMarkingDayOffFor(null); return }
     await load({ silent: true })
     setMarkingDayOffFor(null)
+    setDayOffFormFor(null)
+    setDayOffPD('')
   }
 
   // A texted-in day keeps a full back-and-forth in raw_messages, rendered as
@@ -218,33 +280,57 @@ export default function EmployeeHome({ employee }) {
     const { data: sub } = await supabase.schema('Cores').from('sms_submissions')
       .select('time_in, stated_time_out, lunch_minutes, per_diem_location, entries, supplies, raw_messages, status')
       .eq('id', id).single()
-    if (!sub) return
+    if (!sub || sub.status === 'approved') return
 
     const parts = []
     if (sub.time_in) parts.push(`In ${fmtTimeShort(sub.time_in)}`)
     if (sub.stated_time_out) parts.push(`Out ${fmtTimeShort(sub.stated_time_out)}`)
     if (sub.lunch_minutes != null) parts.push(`Lunch ${sub.lunch_minutes}min`)
     if (sub.per_diem_location && sub.per_diem_location !== 'none') parts.push(`PD: ${sub.per_diem_location}`)
-    for (const e of sub.entries || []) parts.push(`Job# ${e.job_number}: ${e.hours}hrs${e.description ? ' — ' + e.description : ''}`)
+    for (const e of sub.entries || []) parts.push(`Job# ${e.job_number}: ${e.hours == null ? 'hrs TBD' : `${e.hours}hrs`}${e.description ? ' — ' + e.description : ''}`)
     for (const s of sub.supplies || []) parts.push(`Supply: ${s.supply_name} ×${s.quantity}${s.job_number ? ' (Job# ' + s.job_number + ')' : ''}`)
     if (parts.length === 0) return // nothing worth a snapshot
 
     const text = `Submitted via app: ${parts.join(' · ')}`
     const existing = sub.raw_messages || []
-    if (existing.length > 0 && existing[existing.length - 1].text === text) return // unchanged since last snapshot
+    // Unchanged since the last snapshot — compared with the last app snapshot,
+    // not just the last message, so opening and closing a day without changing
+    // anything after an office note doesn't count as answering it.
+    const lastSnapshot = [...existing].reverse().find(m => m.direction === 'in' && String(m.text || '').startsWith('Submitted via app:'))
+    if (lastSnapshot?.text === text) return
 
     await supabase.schema('Cores').from('sms_submissions')
       .update({ raw_messages: [...existing, { ts: new Date().toISOString(), text, direction: 'in' }] })
       .eq('id', id)
   }
 
-  function closeLog() {
-    if (logFor) logActivitySnapshot(logFor)
+  // The office approved this day while the editor was open, so the save
+  // above was refused. Close the editor and say so. The day's id stays
+  // cached, so nothing later inserts a second copy of the day.
+  function lockedDayClosed(ymd) {
+    if (logFor === ymd) {
+      setLogFor(null)
+      setDraftLines([blankDraftLine()])
+      setSupplyLines([blankSupplyLine()])
+      setPhotoFor(null)
+      setPhotoJobId('')
+    }
+    setError(`The office already approved ${shortDate(ymd)}, so that change wasn't saved. Ask the office if something needs fixing.`)
+  }
+
+  async function closeLog() {
+    setClosingLog(true)
+    if (logFor) {
+      const ymd = logFor
+      if (!await autosaveLog(ymd)) { setClosingLog(false); return }
+      await logActivitySnapshot(ymd)
+    }
     setLogFor(null)
     setDraftLines([blankDraftLine()])
     setSupplyLines([blankSupplyLine()])
     setPhotoFor(null)
     setPhotoJobId('')
+    setClosingLog(false)
   }
 
   // Finds (or creates) this day's sms_submissions row, serialized so two
@@ -272,11 +358,24 @@ export default function EmployeeHome({ employee }) {
   // another day or leave the page mid-entry. linesOverride lets a handler
   // that just changed draftLines pass the freshly-computed array straight
   // through instead of reading back the (still-stale, pre-render) state.
-  async function autosaveLog(ymd, linesOverride, suppliesOverride) {
+  function autosaveLog(ymd, linesOverride, suppliesOverride) {
+    // Capture this edit before queuing it. Blurring Notes and then picking a
+    // job can save twice; an older Unknown save must not overwrite the pick.
     const lines = linesOverride ?? draftLines
-    const validLines = lines.filter(l => l.job_id)
+    const supplies = suppliesOverride ?? supplyLines
+    const shift = draftShift
+    setSavingLog(true)
+    const pending = (saveQueuesRef.current[ymd] || Promise.resolve())
+      .then(() => persistLog(ymd, lines, supplies, shift))
+    saveQueuesRef.current[ymd] = pending
+    return pending.finally(() => {
+      if (saveQueuesRef.current[ymd] === pending) setSavingLog(false)
+    })
+  }
+
+  async function persistLog(ymd, lines, rawSupplies, shift) {
     const jobNumberFor = (jobId) => jobs.find(j => j.id === jobId)?.job_number || ''
-    const rawSupplies = suppliesOverride ?? supplyLines
+    const pendingLines = draftEntries(lines.map(l => ({ ...l, job_number: jobNumberFor(l.job_id) })))
     const cleanedSupplies = rawSupplies
       .filter(s => s.supply_name.trim())
       .map(s => ({
@@ -285,18 +384,19 @@ export default function EmployeeHome({ employee }) {
         quantity: Number(s.quantity) > 0 ? Number(s.quantity) : 1,
       }))
 
-    setSavingLog(true); setError('')
+    setError('')
     try {
       let newEntries = []
-      if (validLines.length > 0) {
+      if (pendingLines.length > 0) {
         const { statDay, dailyOTThreshold, alreadyWorked: startAlready } = await fetchDailyOTContext(supabase, employee.id, ymd)
         let alreadyWorked = startAlready + (baseEntriesRef.current[ymd] || []).reduce((s, e) => s + (Number(e.hours) || 0), 0)
-        newEntries = validLines.map(l => {
-          const hours = Number(l.hours) || 0
+        newEntries = pendingLines.map(l => {
+          if (l.hours == null) return { ...l, reg_hours: null, ot_hours: null }
+          const hours = l.hours
           const { reg, ot } = computeDailyOTSplit(hours, alreadyWorked, dailyOTThreshold, statDay)
           alreadyWorked += hours
           return {
-            job_number: jobNumberFor(l.job_id), hours, description: (l.description || '').trim(),
+            ...l,
             reg_hours: Math.round(reg * 100) / 100, ot_hours: Math.round(ot * 100) / 100,
           }
         })
@@ -304,16 +404,20 @@ export default function EmployeeHome({ employee }) {
 
       const entries = [...(baseEntriesRef.current[ymd] || []), ...newEntries]
       const totalHours = entries.reduce((s, e) => s + (Number(e.hours) || 0), 0)
-      const time_in = draftShift.time_in || null
-      const stated_time_out = draftShift.time_out || null
-      const lunch_minutes = draftShift.lunch_minutes === '' ? null : Number(draftShift.lunch_minutes)
-      const per_diem_location = draftShift.per_diem_location.trim() || 'none'
+      const ampm = fixShiftAmPm(shift.time_in, shift.time_out, totalHours, shift.lunch_minutes)
+      if (ampm.changed) {
+        setDraftShift(f => ({ ...f, time_in: ampm.time_in, time_out: ampm.time_out }))
+        setAmPmNote(amPmFixNote(ampm))
+      }
+      const time_in = ampm.time_in || null
+      const stated_time_out = ampm.time_out || null
+      const lunch_minutes = shift.lunch_minutes === '' ? null : Number(shift.lunch_minutes)
+      const per_diem_location = perDiemLocationOrNone(shift.per_diem_location)
       const { calculated_time_out, delta_minutes } = computeSubmissionTiming(time_in, stated_time_out, lunch_minutes, totalHours)
 
-      // Nothing worth persisting yet — no shift time set, no per diem note, no job picked, no supply logged
+      // Skip only an untouched form; a work note alone is a real pending entry.
       if (!time_in && !stated_time_out && lunch_minutes == null && per_diem_location === 'none' && entries.length === 0 && cleanedSupplies.length === 0) {
-        setSavingLog(false)
-        return
+        return true
       }
 
       const id = await ensureDaySubId(ymd)
@@ -321,37 +425,41 @@ export default function EmployeeHome({ employee }) {
       // or "Submit day" step any more (Niki was confused by days techs had to
       // submit as an extra step, 2026-09-29). Each save updates the same
       // pending row in SMS Review; reopening a rejected day to fix it resends it.
-      const { error: err } = await supabase.schema('Cores').from('sms_submissions')
+      // Never touches a day the office has already approved. If the editor
+      // was still open when Niki approved it, an unguarded save here flipped
+      // the approved day back to 'submitted': she saw it again in SMS Review
+      // next to the hours already in Timesheets, rejected it as a duplicate,
+      // and it vanished from SMS Review's Approved list while still being paid
+      // (Nicolae, Nov 17, found 2026-11-19).
+      const { data: saved, error: err } = await supabase.schema('Cores').from('sms_submissions')
         .update({ time_in, stated_time_out, lunch_minutes, per_diem_location, entries, supplies: cleanedSupplies, calculated_time_out, delta_minutes, status: 'submitted', updated_at: new Date().toISOString() })
-        .eq('id', id)
-      if (err) { setError(err.message); setSavingLog(false); return }
+        .eq('id', id).neq('status', 'approved')
+        .select('id')
+      if (err) { setError(err.message); return false }
+      if (!saved || saved.length === 0) {
+        lockedDayClosed(ymd)
+        await load({ silent: true })
+        return true
+      }
       await load({ silent: true })
+      return true
     } catch (e) {
       setError(e.message)
+      return false
     }
-    setSavingLog(false)
   }
 
   // Uploaded straight to the gear-photos bucket — photo or video, the
-  // bucket/UI don't care which (see utils/media.js for how display decides
-  // which to render). Job is optional — same pending_context convention the
-  // SMS/MMS path uses (see sms-timesheet index.ts): picking a job sets
-  // job_id/ship_or_job and clears pending_context; leaving it blank marks
-  // pending_context true so it shows up in Gear Photos' "needs ship/job"
-  // triage queue for the office.
-  async function uploadPhoto(ymd, file) {
-    setUploadingPhoto(true); setError('')
-    const jobNumber = photoJobId ? jobs.find(j => j.id === photoJobId)?.job_number || '' : ''
-    const ext = (file.name.split('.').pop() || 'jpg').toLowerCase()
-    const path = `${ymd}/${employee.id}/${Date.now()}.${ext}`
-    const { error: upErr, thumb_path, sha256 } = await uploadGearPhoto(supabase.storage.from('gear-photos'), path, file)
-    if (upErr) { setError(upErr.message); setUploadingPhoto(false); return }
-    const { error: insErr } = await supabase.schema('Cores').from('gear_photos').insert({
-      employee_id: employee.id, work_date: ymd, from_phone: 'mobile-app',
-      storage_path: path, job_id: photoJobId || null, ship_or_job: jobNumber || null,
-      pending_context: !photoJobId, file_size_bytes: file.size, thumb_path, sha256,
+  // bucket/UI don't care which. Job is optional (see addTechPhoto in
+  // utils/media.js for the pending_context convention).
+  async function uploadPhotos(ymd, files) {
+    setUploadingPhoto('Uploading…'); setError('')
+    const job = photoJobId ? jobs.find(j => j.id === photoJobId) || null : null
+    const { error: err } = await addTechPhotos(supabase, {
+      employeeId: employee.id, ymd, job, files,
+      onProgress: (n, total) => setUploadingPhoto(total > 1 ? `Uploading ${n} of ${total}…` : 'Uploading…'),
     })
-    if (insErr) { setError(insErr.message); setUploadingPhoto(false); return }
+    if (err) { setError(err.message); await load({ silent: true }); setUploadingPhoto(false); return }
     await load({ silent: true })
     setUploadingPhoto(false)
     setPhotoFor(null)
@@ -366,9 +474,31 @@ export default function EmployeeHome({ employee }) {
   // (no job entries) just to carry the note.
   async function saveNote(ymd) {
     const text = noteDraft.trim()
-    if (!text) return
+    if (!text && !editingNote) return
     setSavingNote(true); setError('')
     const daySub = submissions.find(s => s.work_date === ymd)
+    // Editing rewrites the whole note as the tech left it (clearing it removes
+    // the note) — same field the office edits in SMS Review. Only reachable
+    // while the day is still waiting on the office (daySub excludes approved).
+    // A day that was only ever this app note (no jobs, supplies or texts) has
+    // nothing left once it's cleared — remove it rather than leave an empty
+    // item in Niki's SMS Review. Anything texted keeps its row so "What I
+    // texted" stays visible.
+    if (editingNote && daySub) {
+      const emptyAfter = !text && daySub.from_phone === 'mobile-app' && !(daySub.entries || []).length
+        && !(daySub.supplies || []).length && !(daySub.raw_messages || []).length
+      const { error: err } = emptyAfter
+        ? await supabase.schema('Cores').from('sms_submissions').delete().eq('id', daySub.id).eq('employee_id', employee.id).neq('status', 'approved')
+        : await supabase.schema('Cores').from('sms_submissions')
+          .update({ admin_note: text || null, updated_at: new Date().toISOString() }).eq('id', daySub.id)
+      if (err) { setError(err.message); setSavingNote(false); return }
+      await load({ silent: true })
+      setSavingNote(false)
+      setNoteFor(null)
+      setNoteDraft('')
+      setEditingNote(false)
+      return
+    }
     const firstName = (employee.name || '').split(' ')[0] || ''
     const stamp = `[${shortDate(ymd)}${firstName ? ' ' + firstName : ''}]`
     const combined = daySub?.admin_note ? `${daySub.admin_note}\n${stamp} ${text}` : `${stamp} ${text}`
@@ -407,6 +537,18 @@ export default function EmployeeHome({ employee }) {
 
   return (
     <div className="emp-main">
+      {waitingDays.length > 0 && (
+        <div className="emp-office-banner" role="alert">
+          <div className="emp-office-banner-title">📣 The office is waiting on you</div>
+          {waitingDays.map(w => (
+            <button key={w.id} className="emp-office-banner-item" onClick={() => goToDay(w.work_date)}>
+              <span className="emp-office-banner-day">{dayName(w.work_date)} {shortDate(w.work_date)}</span>
+              <span className="emp-office-banner-text">{w.text}</span>
+              <span className="emp-office-banner-go">Fix it →</span>
+            </button>
+          ))}
+        </div>
+      )}
       <div className="emp-week-switch">
         <button onClick={() => setWeekStart(addDays(weekStart, -7))} aria-label="Previous week">‹</button>
         <div className="emp-week-label" onClick={() => setWeekStart(payWeekRange(todayYMD())[0])}>
@@ -437,6 +579,7 @@ export default function EmployeeHome({ employee }) {
         // but not yet reviewed, so it's still editable from here.
         const daySub = submissions.find(s => s.work_date === ymd)
         const subTotalHours = (daySub?.entries || []).reduce((s, e) => s + (Number(e.hours) || 0), 0)
+        const officeNote = openOfficeNote(daySub)
         // Quick-glance status beside the date — the fuller "In X · Out Y ·
         // tap to edit" hints below still carry the detail; this is just so
         // a tech can tell a day's state without scrolling into the card.
@@ -447,7 +590,7 @@ export default function EmployeeHome({ employee }) {
           : null
 
         return (
-          <div className="emp-card" id={`day-${ymd}`} key={ymd}>
+          <div className={`emp-card${officeNote ? ' emp-card-office-waiting' : ''}`} id={`day-${ymd}`} key={ymd}>
             <div className="emp-day-header">
               <div>
                 <div className="emp-day-name">
@@ -462,6 +605,23 @@ export default function EmployeeHome({ employee }) {
               </div>
               {totalHours > 0 && <div className="emp-day-total">{fmtHours(totalHours)}h</div>}
             </div>
+
+            {officeNote && (
+              <div className="emp-office-note">
+                <div className="emp-office-note-title">📣 The office needs you to check this day</div>
+                <div className="emp-office-note-text">{officeNote.text}</div>
+                <AutoGrowTextarea
+                  className="emp-office-note-reply"
+                  value={officeReplyDrafts[daySub.id] || ''}
+                  onChange={e => setOfficeReplyDrafts(d => ({ ...d, [daySub.id]: e.target.value }))}
+                  placeholder="Reply to the office (optional)"
+                />
+                <button className="emp-btn" disabled={answeringNote === daySub.id} onClick={() => answerOfficeNote(daySub)}>
+                  {answeringNote === daySub.id ? 'Sending…' : (officeReplyDrafts[daySub.id] || '').trim() ? 'Send reply' : '✓ Done — I fixed it'}
+                </button>
+                <div className="emp-hint">Fix the day below first if something's wrong. Editing it also lets the office know.</div>
+              </div>
+            )}
 
             {logFor === ymd ? (
               <div style={{ marginBottom: '0.75rem', borderBottom: '1px solid #eee', paddingBottom: '0.75rem' }}>
@@ -479,6 +639,10 @@ export default function EmployeeHome({ employee }) {
                       onBlur={() => autosaveLog(ymd)} />
                   </div>
                 </div>
+                {amPmNote && <div className="emp-ampm-note">{amPmNote}</div>}
+                {!draftShift.time_out && [...(baseEntriesRef.current[ymd] || []), ...draftLines].some(l => Number(l.hours) > 0) && (
+                  <div className="emp-ampm-note">Time out is missing. Fill it in — the office can't approve this day without it.</div>
+                )}
                 <div className="emp-row-2">
                   <div className="emp-field">
                     <label>Lunch (min)</label>
@@ -519,7 +683,7 @@ export default function EmployeeHome({ employee }) {
                     </div>
                     <div className="emp-field">
                       <label>Notes</label>
-                      <input type="text" value={line.description}
+                      <AutoGrowTextarea value={line.description}
                         onChange={e => setDraftLines(lines => lines.map((l, idx) => idx === i ? { ...l, description: e.target.value } : l))}
                         onBlur={() => autosaveLog(ymd)} />
                     </div>
@@ -576,23 +740,26 @@ export default function EmployeeHome({ employee }) {
                 })()}
 
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '0.6rem', marginTop: '0.9rem' }}>
-                  <button className="emp-btn" disabled={savingLog} onClick={closeLog}>Save Entry</button>
+                  <button className="emp-btn" disabled={closingLog} onClick={closeLog}>{closingLog ? 'Saving…' : 'Save Entry'}</button>
                   {/* Everything above autosaves as it's typed, so there's nothing to
                       actually discard — this closes the same way Save Entry does.
                       It exists for whoever opened this just to look and wants a
                       button that doesn't read like they're committing to anything. */}
-                  <button type="button" className="emp-inline-link" style={{ fontSize: '0.85rem' }} disabled={savingLog} onClick={closeLog}>Cancel</button>
+                  <button type="button" className="emp-inline-link" style={{ fontSize: '0.85rem' }} disabled={closingLog} onClick={closeLog}>Cancel</button>
                   {savingLog && <span style={{ fontSize: '0.8rem', color: '#999' }}>Saving…</span>}
                 </div>
               </div>
             ) : daySub?.time_in ? (
               <div className="emp-hint" style={{ marginBottom: '0.6rem', cursor: 'pointer' }} onClick={() => openLog(ymd)}>
                 {`${daySub.status === 'rejected' ? '✗ Sent back' : '⏳ Submitted'}: In ${fmtTimeShort(daySub.time_in)} · Out ${daySub.stated_time_out ? fmtTimeShort(daySub.stated_time_out) : '—'} · Lunch ${daySub.lunch_minutes ?? 0}min · PD: ${daySub.per_diem_location && daySub.per_diem_location !== 'none' ? daySub.per_diem_location : 'none'} (tap to edit)`}
+                {!daySub.stated_time_out && (daySub.entries || []).some(e => Number(e.hours) > 0) && (
+                  <div style={{ color: '#c00', fontWeight: 600, marginTop: '0.25rem' }}>Time out is missing — tap to add it so the office can approve this day.</div>
+                )}
               </div>
             ) : daySub?.is_day_off && daySub.status !== 'rejected' ? (
               // No fields to reopen for a day-off request — nothing tappable,
               // just a status line until the office approves or declines it.
-              <div className="emp-hint" style={{ marginBottom: '0.6rem' }}>⏳ Day off — sent to the office for approval</div>
+              <div className="emp-hint" style={{ marginBottom: '0.6rem' }}>⏳ Day off — sent to the office for approval{daySub.per_diem_location && !['none', 'Office entry'].includes(daySub.per_diem_location) ? ` · PD: ${daySub.per_diem_location}` : ''}</div>
             ) : dayEntries.length > 0 ? (
               // Already approved, no pending sub (submissions excludes
               // status='approved') — the "+ Add Job Info" button below is
@@ -628,6 +795,18 @@ export default function EmployeeHome({ employee }) {
                     }}>+ Photo</button>
                 )}
               </>
+            ) : dayOffFormFor === ymd ? (
+              <div className="emp-field" style={{ marginBottom: '0.6rem' }}>
+                <label>Day off — per diem?</label>
+                <input type="text" placeholder='"none" or hotel / city' value={dayOffPD}
+                  onChange={e => setDayOffPD(e.target.value)} style={{ marginBottom: '0.5rem' }} />
+                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                  <button className="emp-btn emp-btn-small" disabled={markingDayOffFor === ymd}
+                    onClick={() => markDayOff(ymd, dayOffPD)}>{markingDayOffFor === ymd ? 'Sending…' : 'Send day off'}</button>
+                  <button className="emp-btn emp-btn-secondary emp-btn-small" disabled={markingDayOffFor === ymd}
+                    onClick={() => { setDayOffFormFor(null); setDayOffPD('') }}>Cancel</button>
+                </div>
+              </div>
             ) : (
               // A gray "tap to..." hint line reads as informational text, not
               // as something to press — a real button here instead of just a
@@ -635,7 +814,7 @@ export default function EmployeeHome({ employee }) {
               <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.6rem' }}>
                 <button className="emp-btn emp-btn-secondary emp-btn-small" onClick={() => openLog(ymd)}>+ Add Job Info</button>
                 <button className="emp-btn emp-btn-secondary emp-btn-small" disabled={markingDayOffFor === ymd}
-                  onClick={() => markDayOff(ymd)}>{markingDayOffFor === ymd ? 'Marking…' : 'Day Off'}</button>
+                  onClick={() => { setDayOffFormFor(ymd); setDayOffPD('') }}>Day Off</button>
               </div>
             )}
 
@@ -654,15 +833,15 @@ export default function EmployeeHome({ employee }) {
                 </div>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <label className="emp-btn" style={{ position: 'relative', overflow: 'hidden', opacity: uploadingPhoto ? 0.5 : 1, cursor: uploadingPhoto ? 'not-allowed' : 'pointer' }}>
-                    {uploadingPhoto ? 'Uploading…' : 'Take / choose photo or video'}
+                    {uploadingPhoto || 'Take / choose photos or videos'}
                     {/* display:none (or visibility:hidden) on a file input silently blocks the
                         native picker from opening on iOS Safari when triggered via a wrapping
                         label — has to stay "visible" (just invisible/off-screen) for tapping the
                         label to work. capture="environment" is left off so the OS offers both
                         camera and library, matching what "Take / choose photo or video" promises. */}
-                    <input type="file" accept="image/*,video/*" disabled={uploadingPhoto}
+                    <input type="file" accept="image/*,video/*" multiple disabled={!!uploadingPhoto}
                       style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0, cursor: uploadingPhoto ? 'not-allowed' : 'pointer' }}
-                      onChange={e => { const f = e.target.files?.[0]; if (f) uploadPhoto(ymd, f) }} />
+                      onChange={e => { const fs = [...(e.target.files || [])]; e.target.value = ''; if (fs.length) uploadPhotos(ymd, fs) }} />
                   </label>
                   <button className="emp-btn emp-btn-secondary" onClick={() => { setPhotoFor(null); setPhotoJobId('') }}>Cancel</button>
                 </div>
@@ -699,16 +878,7 @@ export default function EmployeeHome({ employee }) {
               </div>
             )}
 
-            {dayPhotos.length > 0 && (
-              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
-                {dayPhotos.map(p => (
-                  <div key={p.id} onClick={() => setPhotoLightbox(p)} style={{ cursor: 'pointer' }}>
-                    <MediaThumb src={gearPhotoUrl(p.thumb_path || p.storage_path)} alt={p.ship_or_job || 'photo'}
-                      style={{ width: '3.2rem', height: '3.2rem', objectFit: 'cover', borderRadius: '4px', border: '1px solid #ddd', display: 'block' }} />
-                  </div>
-                ))}
-              </div>
-            )}
+            <PhotoThumbs photos={dayPhotos} onOpen={setPhotoLightbox} style={{ marginTop: '0.5rem' }} />
 
             {daySub && (
               <div style={{ marginTop: '0.75rem', borderTop: '1px solid #eee', paddingTop: '0.75rem' }}>
@@ -738,14 +908,14 @@ export default function EmployeeHome({ employee }) {
                     Supplies: {daySub.supplies.map(s => `${s.supply_name} ×${s.quantity}`).join(', ')}
                   </div>
                 )}
-                {daySub.from_phone !== 'mobile-app' && (daySub.raw_messages || []).length > 0 && (
+                {(daySub.raw_messages || []).length > 0 && (daySub.from_phone !== 'mobile-app' || daySub.raw_messages.some(m => m.direction === 'out')) && (
                   // Everything a guy texts in should stay visible to him, even when it
                   // didn't turn into a job entry or note (skipped/garbled parses, a
                   // "no job entries" save, etc.) — same conversation Niki sees in SMS
                   // Review, so nothing he sent looks like it just vanished.
                   <details style={{ marginTop: '0.4rem' }}>
                     <summary style={{ cursor: 'pointer', color: '#888', fontSize: '0.82rem' }}>
-                      What I texted ({daySub.raw_messages.length})
+                      {daySub.from_phone === 'mobile-app' ? 'Messages with the office' : 'What I texted'} ({daySub.raw_messages.length})
                     </summary>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.4rem' }}>
                       {daySub.raw_messages.map((m, i) => (
@@ -764,9 +934,16 @@ export default function EmployeeHome({ employee }) {
                 {daySub.admin_note && (
                   <div className="emp-hint" style={{ whiteSpace: 'pre-line' }}>
                     Note: {daySub.admin_note}
+                    {noteFor !== ymd && (
+                      <button className="emp-inline-link" style={{ marginLeft: '0.5rem' }}
+                        onClick={() => { setNoteFor(ymd); setEditingNote(true); setNoteDraft(daySub.admin_note); setError('') }}>Edit note</button>
+                    )}
                   </div>
                 )}
-                {(daySub.entries || []).length > 0 && (
+                {/* Not gated on having jobs — a texted-in day whose jobs were all
+                    removed (or that only has an "In 7:15" so far) still needs a
+                    way in to add them (Jim, 2026-10-28). */}
+                {!daySub.is_day_off && (
                   <button className="emp-btn emp-btn-secondary emp-btn-small" style={{ marginTop: '0.5rem' }}
                     onClick={() => navigate(`pending/${daySub.id}/edit`)}>Edit</button>
                 )}
@@ -776,15 +953,15 @@ export default function EmployeeHome({ employee }) {
             {noteFor === ymd ? (
               <div style={{ marginTop: '0.5rem' }}>
                 <div className="emp-field">
-                  <label>Note (not tied to a job)</label>
-                  <input type="text" value={noteDraft} placeholder="Fill in your note here"
+                  <label>{editingNote ? 'Day note (clear it to remove the note)' : 'Note (not tied to a job)'}</label>
+                  <AutoGrowTextarea value={noteDraft} placeholder="Fill in your note here"
                     onChange={e => setNoteDraft(e.target.value)} />
                 </div>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
-                  <button className="emp-btn" disabled={savingNote || !noteDraft.trim()} onClick={() => saveNote(ymd)}>
+                  <button className="emp-btn" disabled={savingNote || (!editingNote && !noteDraft.trim())} onClick={() => saveNote(ymd)}>
                     {savingNote ? 'Saving…' : 'Save note'}
                   </button>
-                  <button className="emp-btn emp-btn-secondary" onClick={() => { setNoteFor(null); setNoteDraft('') }}>Cancel</button>
+                  <button className="emp-btn emp-btn-secondary" onClick={() => { setNoteFor(null); setNoteDraft(''); setEditingNote(false) }}>Cancel</button>
                 </div>
               </div>
             ) : (
@@ -792,7 +969,7 @@ export default function EmployeeHome({ employee }) {
               // "+ Add Job Info" made this read as another way to add a job,
               // so the guys kept tapping it by mistake instead of the real button.
               <button className="emp-inline-link" style={{ display: 'block', marginTop: '0.5rem', marginLeft: '0.5rem', color: '#888', fontWeight: 400 }}
-                onClick={() => { setNoteFor(ymd); setNoteDraft(''); setError('') }}>Add a note (not a job)</button>
+                onClick={() => { setNoteFor(ymd); setEditingNote(false); setNoteDraft(''); setError('') }}>Add a note (not a job)</button>
             )}
 
           </div>
@@ -800,21 +977,8 @@ export default function EmployeeHome({ employee }) {
       })}
 
       {photoLightbox && (
-        <div
-          onClick={() => setPhotoLightbox(null)}
-          style={{
-            position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 1000,
-            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem', cursor: 'zoom-out',
-          }}
-        >
-          <div onClick={e => e.stopPropagation()} style={{ maxWidth: '100%', maxHeight: '100%' }}>
-            <MediaViewer
-              src={gearPhotoUrl(photoLightbox.storage_path)}
-              alt={photoLightbox.ship_or_job || 'photo'}
-              style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 4 }}
-            />
-          </div>
-        </div>
+        <PhotoEditSheet photo={photoLightbox} jobs={jobs} employeeId={employee.id}
+          onClose={() => setPhotoLightbox(null)} onChanged={() => load({ silent: true })} />
       )}
 
     </div>
