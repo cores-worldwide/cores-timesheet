@@ -79,3 +79,16 @@ test('name built from type, kind and digital/analog', () => {
   // a kind from another type is dropped when the type changes
   assert.deepEqual(namingFields({ tool_type: 'torque', kind: 'Outside', readout: 'digital' }), { kind: null, readout: null, name: 'Torque wrench' })
 })
+
+test('forklift names use the fuel kind and inspected rigging fields', () => {
+  for (const kind of ['Electric', 'Propane', 'Diesel']) {
+    assert.equal(buildName({ tool_type: 'forklift', kind }), `${kind} forklift`)
+  }
+  assert.equal(buildName({ tool_type: 'forklift' }), 'Forklift')
+  assert.deepEqual(namingFields({ tool_type: 'forklift', kind: 'Manual', readout: 'digital' }), { kind: null, readout: null, name: 'Forklift' })
+  const ty = typeOf({ tool_type: 'forklift' })
+  assert.equal(ty.cat, 'rigging')
+  assert.equal(ty.by, 'Inspected by')
+  assert.equal(ty.exp, 'Inspection expires')
+  assert.deepEqual(ty.specs.map(([column, label]) => [column, label]), [['capacity', 'Capacity'], ['lift', 'Lift height']])
+})

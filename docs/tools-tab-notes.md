@@ -12,6 +12,15 @@ All of it is **live on production**: PR #192 (the tab), #193 (Serial Number head
 - Development happened in the worktree `~/developer/cores/timesheets-tools`. The main checkout `~/developer/cores/timesheets` is on an older branch and holds uncommitted bot edits that aren't ours. Don't touch them.
 - Releases follow Jim's rule: dev first, then his OK, then production migration, merge, and functions, then one read-only live check.
 
+## Forklift — dev only, awaiting Jim's review (2026-12-02)
+
+- Branch `add-forklift-tool`, from `origin/main` at `cb54a17`; worktree `/private/tmp/cores-timesheets-forklift`. The original checkout and its uncommitted bot edits were left untouched.
+- Adds **Forklift** to **Rigging** (inspected), with **Kind: Electric / Propane / Diesel**, **Capacity** and **Lift height**. Names are built automatically, e.g. "Propane forklift".
+- `20261202150000_tools_forklift_type.sql` widens `tools_tool_type_check`, keeping all existing types. Applied in a transaction to **dev only** (`cores-timesheets-dev`); production still has no forklift type. Dev uses direct SQL and has no `supabase_migrations.schema_migrations` ledger.
+- Verified: `npm run test:tools` (9 passing checks, including all three forklift names and inspection/spec metadata); `npm run build` (passes, existing large-bundle warning); real local UI save of a synthetic Propane forklift with the green DEV banner, followed by reload, Rigging/Forklifts filter, retained specs/inspection dates and history. The synthetic tool, its history and audit rows were physically removed from dev; SQL counts were zero and a fresh UI reload confirmed removal. No photos were uploaded.
+- Review: [local Tools tab](http://127.0.0.1:5215/cores-timesheet/#/tools). Restart from this worktree with `npm run dev -- --host 127.0.0.1 --port 5215 --strictPort`; require the green DEV banner. Local dev environment and dependencies are reused from `~/developer/cores/timesheets-tools` through ignored links. If the temporary worktree is removed, recreate it from `add-forklift-tool` and restore those local links.
+- **Stop here until Jim approves production.** No push, PR, merge, production migration or deployment performed. After approval: push branch/prepare PR, apply this single migration to production, then merge (publishes GitHub Pages) and do one read-only live check. No edge-function change is needed.
+
 ## How it works
 
 - **Tables (schema "Cores"):** `tools`, `tool_photos`, `tool_history`, plus the private bucket `tool-photos`.
@@ -20,7 +29,7 @@ All of it is **live on production**: PR #192 (the tab), #193 (Serial Number head
   - A replaced photo or file sets `replaced_at`; the old one is kept.
   - Every table has the audit trigger.
 - **Photos are evidence.** The original is stored byte for byte as `<tool>/<uuid>-original.<ext>`. A display copy of at most 1600 px is stored beside it as `-display.jpg`. Never re-encode or strip originals.
-- **Rules** live in `src/utils/tools.js`: types, kinds, `buildName`, `statusOf`, `needsReminder`. It's shared with the PDF (`src/utils/toolsPdf.js`) and the tests (`npm run test:tools`, 8 checks).
+- **Rules** live in `src/utils/tools.js`: types, kinds, `buildName`, `statusOf`, `needsReminder`. It's shared with the PDF (`src/utils/toolsPdf.js`) and the tests (`npm run test:tools`, 9 checks on this branch).
   - Statuses: in date, due within 31 days, quarantined (expired), no expiry date, out for calibration/inspection, in repair, retired.
   - Sending a tool for repair sets its expiry to that day and keeps the old date in `prev_expires`.
 - **Types** are defined in code (`TYPES` in `src/utils/tools.js`). The database only has a check constraint listing the allowed `tool_type` keys. Adding a type means a code change plus a migration that widens the check.
