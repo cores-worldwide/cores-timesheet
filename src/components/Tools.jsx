@@ -361,14 +361,12 @@ export default function Tools() {
                 )
               })}
             </div>
-            <span style={C.lbl}>Type</span>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.9rem' }}>
-              {Object.values(TYPES).filter((x) => x.cat === fty.cat).map((x) => {
-                const on = form.tool_type === x.key
-                return <button key={x.key} type="button" onClick={() => setForm((f) => ({ ...f, tool_type: x.key }))} style={{ ...C.btn, background: on ? '#e4eefa' : '#fff', color: on ? '#0b4f99' : '#333', borderColor: on ? '#0066cc' : '#c5c9d1' }}>{x.label}</button>
-              })}
-            </div>
             <div style={C.grid2}>
+              <Field label="Type">
+                <select style={{ ...C.inp, marginTop: '0.25rem', fontWeight: 400 }} value={form.tool_type} onChange={(e) => setForm((f) => ({ ...f, tool_type: e.target.value }))}>
+                  {Object.values(TYPES).filter((x) => x.cat === fty.cat).map((x) => <option key={x.key} value={x.key}>{x.label}</option>)}
+                </select>
+              </Field>
               <NameFields v={form} set={setF} ty={fty} />
               <Input label="Make" value={form.make} onChange={setF('make')} />
               <Input label="Model" value={form.model} onChange={setF('model')} />

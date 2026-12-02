@@ -6,12 +6,12 @@
 const CAL = {
   check: 'calibration', Check: 'Calibration', by: 'Calibrated by', last: 'Last calibrated', exp: 'Calibration expires',
   doneOn: 'Calibrated on', doneWord: 'Calibrated', sendBtn: 'Sent out for calibration', outWord: 'Out for calibration',
-  tagLabel: 'Serial Number', stickerLabel: 'Calibration sticker', byPh: 'e.g. Land & Sea (tech DH)',
+  tagLabel: 'Serial Number', stickerLabel: 'Calibration sticker', byPh: '',
 }
 const INSP = {
   check: 'inspection', Check: 'Inspection', by: 'Inspected by', last: 'Last inspected', exp: 'Inspection expires',
   doneOn: 'Inspected on', doneWord: 'Inspected', sendBtn: 'Sent out for inspection', outWord: 'Out for inspection',
-  tagLabel: 'Serial Number', stickerLabel: 'Inspection tag', byPh: 'e.g. the lifting inspection company',
+  tagLabel: 'Serial Number', stickerLabel: 'Inspection tag', byPh: '',
 }
 
 export const CATS = {
