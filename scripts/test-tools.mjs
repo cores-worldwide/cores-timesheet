@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildName, namingFields, statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf } from '../src/utils/tools.js'
+import { CATS, buildName, namingFields, statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf } from '../src/utils/tools.js'
 import { buildToolsReport } from '../src/utils/toolsPdf.js'
 
 const T = '2026-12-01'
@@ -80,15 +80,27 @@ test('name built from type, kind and digital/analog', () => {
   assert.deepEqual(namingFields({ tool_type: 'torque', kind: 'Outside', readout: 'digital' }), { kind: null, readout: null, name: 'Torque wrench' })
 })
 
-test('forklift names use the fuel kind and inspected rigging fields', () => {
+test('forklift names use the fuel kind and inspection fields in their own group', () => {
   for (const kind of ['Electric', 'Propane', 'Diesel']) {
     assert.equal(buildName({ tool_type: 'forklift', kind }), `${kind} forklift`)
   }
   assert.equal(buildName({ tool_type: 'forklift' }), 'Forklift')
   assert.deepEqual(namingFields({ tool_type: 'forklift', kind: 'Manual', readout: 'digital' }), { kind: null, readout: null, name: 'Forklift' })
   const ty = typeOf({ tool_type: 'forklift' })
-  assert.equal(ty.cat, 'rigging')
+  assert.equal(ty.cat, 'forklift')
   assert.equal(ty.by, 'Inspected by')
   assert.equal(ty.exp, 'Inspection expires')
   assert.deepEqual(ty.specs.map(([column, label]) => [column, label]), [['capacity', 'Capacity'], ['lift', 'Lift height']])
+})
+
+test('three groups have matching add defaults and a consistent sort order', () => {
+  for (const group of Object.values(CATS)) {
+    assert.equal(typeOf({ tool_type: group.defaultType }).cat, group.key)
+  }
+  const measuring = mic({ id: 'measure' })
+  const rigging = mic({ id: 'rigging', tool_type: 'chain', name: 'Manual chain block' })
+  const forklift = mic({ id: 'forklift', tool_type: 'forklift', name: 'Propane forklift' })
+  for (const list of [[forklift, rigging, measuring], [rigging, measuring, forklift], [measuring, forklift, rigging]]) {
+    assert.deepEqual(sortTools(list, T).map(t => t.id), ['measure', 'rigging', 'forklift'])
+  }
 })

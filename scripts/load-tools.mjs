@@ -14,6 +14,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import sharp from 'sharp'
 import { createClient } from '@supabase/supabase-js'
+import { TYPES } from '../src/utils/tools.js'
 
 const DEV_REF = 'giwexoouqxioxkjhoxoe'
 const folder = process.argv[2]
@@ -29,7 +30,6 @@ if (prod && url.includes(DEV_REF)) { console.error('.env.local points at dev, no
 const supabase = createClient(url, env.VITE_SUPABASE_ANON_KEY)
 const db = supabase.schema('Cores')
 const BY = 'Jim'
-const CAT = { measuring: 'measure', torque: 'measure', measureOther: 'measure', chain: 'rigging', crane: 'rigging', rigOther: 'rigging' }
 const TYPE = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.heic': 'image/heic' }
 
 const must = (r, what) => { if (r.error) throw new Error(what + ': ' + r.error.message); return r.data }
@@ -38,10 +38,12 @@ console.log(`Loading ${tools.length} tools into ${prod ? 'LIVE' : 'dev'}…`)
 
 let added = 0, skipped = 0, photos = 0
 for (const t of tools) {
+  const type = TYPES[t.tool_type]
+  if (!type) throw new Error('Unknown tool type: ' + t.tool_type)
   const existing = must(await db.from('tools').select('id').eq('name', t.name).eq('sticker_id', t.sticker_id).is('deleted_at', null), 'check')
   if (existing.length) { skipped++; console.log('  skip (already on file):', t.name, t.sticker_id); continue }
   const { key, photos: ph, history, ...fields } = t
-  const row = must(await db.from('tools').insert({ ...fields, category: CAT[t.tool_type], created_by_name: BY, updated_by_name: BY }).select('id').single(), 'insert ' + key)
+  const row = must(await db.from('tools').insert({ ...fields, category: type.cat, created_by_name: BY, updated_by_name: BY }).select('id').single(), 'insert ' + key)
   for (const h of history) must(await db.from('tool_history').insert({ tool_id: row.id, event_date: h.date, what: h.what, done_by: h.done_by, entered_by_name: BY }), 'history')
   for (const p of ph) {
     const id = crypto.randomUUID()
