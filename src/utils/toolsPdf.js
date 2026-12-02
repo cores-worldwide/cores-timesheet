@@ -66,7 +66,7 @@ export function buildToolsReport(tools, today) {
   y += 14
 
   // Table
-  const cols = [['Tool', 150], ['Make / model', 104], ['Size / range', 62], ['ID # (sticker)', 66], ['Calibrated / inspected by', 118], ['Last done', 62], ['Expires', 82], ['Status', 0]]
+  const cols = [['Tool', 150], ['Make / model', 104], ['Size / range', 62], ['Serial Number', 66], ['Calibrated / inspected by', 118], ['Last done', 62], ['Expires', 82], ['Status', 0]]
   const used = cols.reduce((a, [, w]) => a + w, 0)
   cols[cols.length - 1][1] = W - 2 * M - used
   if (cols[cols.length - 1][1] < 60) throw new Error('Status report columns are too wide for the page')
