@@ -8,7 +8,7 @@ import { downloadToolsReport } from '../utils/toolsPdf'
 import { getAdminName } from './PasswordGate'
 
 // Tools tab (Jim, 2026-12-01): the office's calibrated measuring tools and
-// inspected rigging. Built from the mockup Tracy and Niki saw
+// inspected rigging and forklifts. Built from the mockup Tracy and Niki saw
 // (https://claude.ai/artifact/WdD5L84seUo3x4gLdnid3e). Office only.
 
 const C = {
@@ -266,11 +266,11 @@ export default function Tools() {
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'flex-end', gap: '1rem', marginBottom: '1.25rem' }}>
           <div>
             <h1 style={{ margin: '0 0 0.3rem', fontSize: '1.9rem' }}>Tools</h1>
-            <p style={{ margin: 0, color: '#555' }}>Two kinds: <strong>Measuring</strong> (micrometers, torque wrenches — calibrated) and <strong>Rigging</strong> (chain blocks, cranes, slings — inspected).</p>
+            <p style={{ margin: 0, color: '#555' }}><strong>Measuring</strong> tools are calibrated. <strong>Rigging</strong> and <strong>Forklifts</strong> are inspected.</p>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
             <button type="button" style={B.plain} onClick={() => downloadToolsReport(tools, today)}>Status report (PDF)</button>
-            <button type="button" style={B.primary} onClick={() => { setForm({ ...EMPTY_FORM, tool_type: cat === 'rigging' ? 'chain' : 'measuring' }); setFormPhotos({}); setError(''); setModal('add') }}>+ Add tool</button>
+            <button type="button" style={B.primary} onClick={() => { setForm({ ...EMPTY_FORM, tool_type: CATS[cat]?.defaultType || 'measuring' }); setFormPhotos({}); setError(''); setModal('add') }}>+ Add tool</button>
           </div>
         </div>
 
@@ -350,11 +350,11 @@ export default function Tools() {
         {modal === 'add' && (
           <Dialog title="Add tool" width={720} onClose={closeModal}>
             <span style={C.lbl}>Group</span>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.5rem', marginBottom: '0.8rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.5rem', marginBottom: '0.8rem' }}>
               {Object.values(CATS).map((c) => {
                 const on = fty.cat === c.key
                 return (
-                  <button key={c.key} type="button" onClick={() => setForm((f) => ({ ...f, tool_type: c.key === 'rigging' ? 'chain' : 'measuring' }))} style={{ padding: '0.6rem 0.9rem', borderRadius: 6, border: `1px solid ${on ? '#0066cc' : '#c5c9d1'}`, background: on ? '#0066cc' : '#fff', color: on ? '#fff' : '#222', textAlign: 'left', cursor: 'pointer', fontFamily: 'inherit', minHeight: 56 }}>
+                  <button key={c.key} type="button" onClick={() => setForm((f) => ({ ...f, tool_type: c.defaultType }))} style={{ padding: '0.6rem 0.9rem', borderRadius: 6, border: `1px solid ${on ? '#0066cc' : '#c5c9d1'}`, background: on ? '#0066cc' : '#fff', color: on ? '#fff' : '#222', textAlign: 'left', cursor: 'pointer', fontFamily: 'inherit', minHeight: 56 }}>
                     <span style={{ display: 'block', fontWeight: 700 }}>{c.label}</span>
                     <span style={{ display: 'block', fontSize: '0.8rem', opacity: 0.85 }}>{c.blurb}</span>
                   </button>

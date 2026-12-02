@@ -1,7 +1,6 @@
 // Tools tab rules (Jim, 2026-12-01), shared by the Tools screen, its status
-// report PDF and scripts/test-tools.mjs. Two kinds (Jeff's suggestion):
-// Measuring tools are calibrated, Rigging is inspected — same lifecycle,
-// different words and fields.
+// report PDF and scripts/test-tools.mjs. Measuring tools are calibrated;
+// Rigging and Forklifts are inspected — same lifecycle, different fields.
 
 const CAL = {
   check: 'calibration', Check: 'Calibration', by: 'Calibrated by', last: 'Last calibrated', exp: 'Calibration expires',
@@ -15,8 +14,9 @@ const INSP = {
 }
 
 export const CATS = {
-  measure: { key: 'measure', label: 'Measuring', blurb: 'micrometers, torque wrenches — calibrated' },
-  rigging: { key: 'rigging', label: 'Rigging', blurb: 'chain blocks, cranes, slings — inspected' },
+  measure: { key: 'measure', label: 'Measuring', defaultType: 'measuring', blurb: 'micrometers, torque wrenches — calibrated' },
+  rigging: { key: 'rigging', label: 'Rigging', defaultType: 'chain', blurb: 'chain blocks, cranes, slings — inspected' },
+  forklift: { key: 'forklift', label: 'Forklifts', defaultType: 'forklift', blurb: 'electric, propane, diesel — inspected' },
 }
 
 // specs: [column, label, placeholder]
@@ -41,6 +41,9 @@ export const TYPES = {
     specs: [['capacity', 'Capacity (WLL)', 'e.g. 2 t'], ['lift', 'Lift height', 'e.g. 3 m']] },
   crane: { ...INSP, cat: 'rigging', key: 'crane', label: 'Crane', plural: 'Cranes', namePh: 'e.g. Portable gantry crane',
     specs: [['capacity', 'Capacity (WLL)', 'e.g. 5 t'], ['lift', 'Span / reach', 'e.g. 6 m']] },
+  forklift: { ...INSP, cat: 'forklift', key: 'forklift', label: 'Forklift', plural: 'Forklifts', namePh: 'e.g. Electric forklift',
+    kinds: ['Electric', 'Propane', 'Diesel'],
+    specs: [['capacity', 'Capacity', 'e.g. 5,000 lb'], ['lift', 'Lift height', 'e.g. 15 ft']] },
   rigOther: { ...INSP, cat: 'rigging', key: 'rigOther', label: 'Other rigging', plural: 'Other rigging', namePh: 'e.g. Wire rope sling, shackle, lifting beam',
     specs: [['capacity', 'Capacity (WLL)', 'e.g. 3.25 t'], ['lift', 'Size / length', 'e.g. 1/2 in × 10 ft']] },
 }
@@ -152,7 +155,7 @@ export function sortTools(list, today = todayIso()) {
     const sa = statusOf(a, today), sb = statusOf(b, today)
     if (sa.order !== sb.order) return sa.order - sb.order
     const ca = typeOf(a).cat, cb = typeOf(b).cat
-    if (ca !== cb) return ca === 'measure' ? -1 : 1
+    if (ca !== cb) return Object.keys(CATS).indexOf(ca) - Object.keys(CATS).indexOf(cb)
     if (a.name !== b.name) return a.name.localeCompare(b.name)
     return num(specSummary(a)) - num(specSummary(b))
   })
