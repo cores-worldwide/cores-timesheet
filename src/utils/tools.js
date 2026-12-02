@@ -76,7 +76,7 @@ export const SOON_DAYS = 31
 
 // Status order on the list: things that need someone first.
 export const STATUS = {
-  overdue: { key: 'overdue', order: 0, text: 'Overdue', bg: '#fde8e6', fg: '#a8281c' },
+  overdue: { key: 'overdue', order: 0, text: 'Quarantined', bg: '#fde8e6', fg: '#a8281c' },
   nodate: { key: 'nodate', order: 1, text: 'No expiry date', bg: '#fde8e6', fg: '#a8281c' },
   repair: { key: 'repair', order: 2, text: 'In repair', bg: '#efe9fa', fg: '#5b3a9e' },
   soon: { key: 'soon', order: 3, text: 'Due soon', bg: '#fdf1d8', fg: '#7a4f00' },

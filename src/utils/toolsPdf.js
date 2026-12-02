@@ -5,7 +5,7 @@ import { typeOf, specSummary, statusOf, actionText, sortTools, fmtDate, toolLabe
 // counts, every tool in use, retired tools, and what needs action. Runs on
 // as many pages as the list needs.
 
-const REPORT_STATUS = { overdue: 'OVERDUE', nodate: 'NO DATE', repair: 'IN REPAIR', soon: 'DUE SOON', cal: 'OUT', ok: 'IN DATE' }
+const REPORT_STATUS = { overdue: 'QUARANTINED', nodate: 'NO DATE', repair: 'IN REPAIR', soon: 'DUE SOON', cal: 'OUT', ok: 'IN DATE' }
 const RED = [168, 40, 28], PURPLE = [74, 45, 133], AMBER = [122, 79, 0], BLUE = [29, 90, 158], INK = [26, 26, 26]
 const COLOR = { overdue: RED, nodate: RED, repair: PURPLE, soon: AMBER, cal: BLUE, ok: INK }
 
@@ -35,7 +35,7 @@ export function buildToolsReport(tools, today) {
   // Count boxes
   const counts = { overdue: 0, soon: 0, cal: 0, repair: 0, ok: 0 }
   for (const r of inUse) counts[r.s.key === 'nodate' ? 'overdue' : r.s.key] += 1
-  const boxes = [['overdue', "Overdue — don't use"], ['soon', 'Due within a month'], ['cal', 'Out for calibration / inspection'], ['repair', "In repair — don't use"], ['ok', 'In date']]
+  const boxes = [['overdue', "Quarantined — don't use"], ['soon', 'Due within a month'], ['cal', 'Out for calibration / inspection'], ['repair', "In repair — don't use"], ['ok', 'In date']]
   const bw = (W - 2 * M - 4 * 8) / 5
   boxes.forEach(([k, label], i) => {
     const x = M + i * (bw + 8)

@@ -197,7 +197,7 @@ export default function Tools() {
   const counts = { overdue: 0, soon: 0, cal: 0, repair: 0, ok: 0 }
   for (const r of inUse.filter(inCat)) counts[r.s.key === 'nodate' ? 'overdue' : r.s.key] += 1
   const cards = [
-    ['overdue', 'Overdue — don\'t use', '#a8281c'], ['soon', 'Due within a month', '#7a4f00'], ['cal', 'Out for calibration / inspection', '#1d5a9e'],
+    ['overdue', 'Quarantined — don\'t use', '#a8281c'], ['soon', 'Due within a month', '#7a4f00'], ['cal', 'Out for calibration / inspection', '#1d5a9e'],
     ['repair', 'In repair', '#5b3a9e'], ['ok', 'In date', '#1e6b34'],
   ]
   const q = search.trim().toLowerCase()
