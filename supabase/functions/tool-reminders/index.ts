@@ -12,6 +12,7 @@ import { createClient } from "jsr:@supabase/supabase-js@2"
 // 2026-12-01: only Jim until he says otherwise — not Tracy or Niki yet.
 // Without TOOL_REMINDER_TO or RESEND_API_KEY (e.g. on dev) it never sends: it
 // returns what it would have sent. {"dry_run": true} does the same anywhere.
+// The cron call sends the secret from Vault (see the migration).
 //
 // Same rule as needsReminder() in src/utils/tools.js — keep the two the same.
 
@@ -36,10 +37,19 @@ function json(body: unknown, status = 200) {
 Deno.serve(async (req) => {
   let body: any = {}
   try { body = await req.json() } catch { /* empty body */ }
-  const secret = Deno.env.get("TOOL_REMINDERS_SECRET")
-  if (!secret || body.secret !== secret) return json({ ok: false, error: "not allowed" }, 401)
-
   const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { db: { schema: "Cores" } })
+  // Caller must send the shared secret: the TOOL_REMINDERS_SECRET function
+  // secret if set (dev), otherwise the one in Vault (production), checked in
+  // the database so it never has to be copied anywhere.
+  const given = typeof body.secret === "string" ? body.secret : ""
+  const envSecret = Deno.env.get("TOOL_REMINDERS_SECRET")
+  let allowed = false
+  if (envSecret) allowed = given === envSecret
+  else if (given) {
+    const { data } = await supabase.rpc("tool_reminders_secret_ok", { p_secret: given })
+    allowed = data === true
+  }
+  if (!allowed) return json({ ok: false, error: "not allowed" }, 401)
   const today = typeof body.today === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.today) ? body.today : todayAtlantic()
   const cutoff = addDays(today, SOON_DAYS)
 
