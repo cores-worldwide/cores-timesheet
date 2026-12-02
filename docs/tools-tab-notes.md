@@ -2,42 +2,15 @@
 
 Office tab for calibrated and inspected tools (top bar, next to Admin). Built 2026-12-01/02 with Jim. This file is the handoff for any agent continuing the work. Code is the authority; this explains state and decisions.
 
-## Where things are (as of 2026-12-02)
+## Where things are (as of 2026-12-02, end of day)
 
-- **Live on production:** PR #192 (the tab, tables, bucket, reminder email) and PR #193 (column heading "Serial Number").
-- **Open PR #194, branch `quarantined-wording`:** wording changes. Not merged.
-- **Branch `tools-kind`** (pushed, no PR yet) is built on `quarantined-wording` and contains everything from #194 plus the later changes below. **Tested on dev only. Jim has not approved it for production.** Ship #194 and `tools-kind` together: open a PR for `tools-kind`, or retarget #194 to it.
-- Work happened in the worktree `~/developer/cores/timesheets-tools`. The main checkout `~/developer/cores/timesheets` is on an older branch and holds uncommitted bot edits that aren't ours. Don't touch them.
+All of it is **live on production**: PR #192 (the tab), #193 (Serial Number heading), #194 and #195 (Quarantined; Make / Model / Serial Number; Type + Kind + Digital/analog; Bore gauge and "Finger fucker" types; + Add certification for PDF/Word/Excel/photo; Needs action box removed from the list; Type dropdown on Add; no example text in Calibrated/Inspected by). Production has migrations up to `20261202140000_tools_bore_finger_types`, and `tool-reminders` was redeployed after #195.
 
-### On `tools-kind`, not live yet
-
-1. Expired tools say **Quarantined** instead of Overdue: status pill, count card, PDF.
-2. The edit and add forms have separate **Make**, **Model** and **Serial Number** boxes. The list and PDF have separate Make and Model columns. Subtitles, Needs-action text and the reminder email say "S/N" instead of "ID".
-3. **No typed tool name** for most types. Type comes first, then **Kind**; the name is built and stored in `name`:
-   - Micrometer: Outside / Inside / Depth, plus a **Digital / analog** dropdown, e.g. "Outside micrometer, digital"
-   - Torque wrench: Click / Dial / Digital
-   - Chain block: Manual / Electric
-   - Bore gauge (new type): Dial / Digital
-   - "Finger fucker" (new type, Jim's shop name for now; he'll rename it later): no Kind box, the name is the type
-   - Crane, Other measuring and Other rigging keep a typed **Description**
-   - The Add screen's Measuring/Rigging choice is called **Group**. Type is a dropdown there too.
-4. **+ Add certification** accepts PDF, Word, Excel, CSV, text or a photo. A file that isn't a photo shows as a card that opens the original in a new tab.
-5. The **Needs action** box is removed from the Tools list. The PDF still has its Needs action section; Jim hasn't said to remove it.
-6. The "Calibrated by" and "Inspected by" boxes have no example text. Jim said "e.g. Land & Sea" looked already filled in.
-
-### Migrations on `tools-kind` (all applied to dev, NONE to production yet)
-
-- `20261202120000_tools_kind_readout.sql`: adds `kind` and `readout`, fills them from existing names, and rebuilds `name`. On production this renames the 23 live tools. "Inside micrometer set" becomes "Inside micrometer, analog". Micrometers without "digital" in the name become analog. The CDI wrench becomes Click; the chain block becomes Manual.
-- `20261202130000_tool_photos_cert_files.sql`: the bucket accepts PDF, Word, Excel, CSV and text.
-- `20261202140000_tools_bore_finger_types.sql`: widens the `tool_type` check to include `bore` and `finger`.
-
-### Release order (Jim's rule: his OK first)
-
-1. Get Jim's OK, after he has checked dev in the local app (green banner): `npm run dev` in the worktree, then open `#/tools`.
-2. Apply the three migrations to production in timestamp order.
-3. Merge the PR(s). Pushing to main publishes GitHub Pages.
-4. Redeploy `tool-reminders` to production (`supabase functions deploy tool-reminders --project-ref wgjuflwbkmgirhqoqfgp --no-verify-jwt`). The email wording changed (S/N).
-5. One read-only live check: the site's `version.json` matches the merge commit, the tool count and names look right, and no test rows exist.
+- The 23 live tools were renamed by the Kind migration: 9 "Outside micrometer, digital", 6 "Outside micrometer, analog", 3 "Depth micrometer, analog", 3 "Inside micrometer, analog" (they were "Inside micrometer set"), 1 "Click torque wrench" and 1 "Manual chain block".
+- The status report PDF still has its Needs action section. Jim hasn't said to remove it.
+- Merging #195 didn't start the Pages deploy on its own. It was started by hand (`gh workflow run "Deploy to GitHub Pages" --ref main`). If a merge doesn't publish, check `version.json` against the merge commit.
+- Development happened in the worktree `~/developer/cores/timesheets-tools`. The main checkout `~/developer/cores/timesheets` is on an older branch and holds uncommitted bot edits that aren't ours. Don't touch them.
+- Releases follow Jim's rule: dev first, then his OK, then production migration, merge, and functions, then one read-only live check.
 
 ## How it works
 
