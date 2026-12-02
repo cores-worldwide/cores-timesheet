@@ -295,7 +295,7 @@ export default function Tools() {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.92rem', minWidth: 1000 }}>
             <thead>
               <tr style={{ background: '#f7f8fa', textAlign: 'left', color: '#555' }}>
-                {['Tool', 'Make / model', 'Size / range', 'ID # (sticker)', 'Calibrated / inspected by', 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
+                {['Tool', 'Make / model', 'Size / range', 'Serial Number', 'Calibrated / inspected by', 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
               </tr>
             </thead>
             <tbody>
