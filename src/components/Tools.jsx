@@ -353,7 +353,7 @@ export default function Tools() {
             <div style={C.grid2}>
               <Input wide label="Tool name *" value={form.name} onChange={setF('name')} placeholder={fty.namePh} />
               <Input label="Make" value={form.make} onChange={setF('make')} />
-              <Input label="Model / serial" value={form.model} onChange={setF('model')} />
+              <Input label="Model" value={form.model} onChange={setF('model')} />
               {fty.specs.map(([k, label, ph]) => <Input key={k} label={label} value={form[k]} onChange={setF(k)} placeholder={ph} />)}
               <Input label={fty.tagLabel} value={form.sticker_id} onChange={setF('sticker_id')} />
               <Input label={fty.by} value={form.done_by} onChange={setF('done_by')} placeholder={fty.byPh} />
@@ -391,7 +391,7 @@ export default function Tools() {
   const s = statusOf(t, today)
   const ty = typeOf(t)
   const dty = draft ? typeOf(draft) : ty
-  const subtitle = [t.make, t.model, specText(t)].filter(Boolean).join(' · ') + (t.sticker_id ? ' · ID ' + t.sticker_id : '')
+  const subtitle = [t.make, t.model, specText(t)].filter(Boolean).join(' · ') + (t.sticker_id ? ' · S/N ' + t.sticker_id : '')
   const retired = s.key === 'retired'
   const paused = ['repair', 'cal', 'retired'].includes(s.key)
   const unsaved = draft && DRAFT_KEYS.some((k) => (draft[k] || '') !== (t[k] || ''))
@@ -511,7 +511,7 @@ export default function Tools() {
               <Input label="Tool name" value={draft.name} onChange={setD('name')} />
               <Field label="Type"><TypeSelect value={draft.tool_type} onChange={setD('tool_type')} /></Field>
               <Input label="Make" value={draft.make} onChange={setD('make')} />
-              <Input label="Model / serial" value={draft.model} onChange={setD('model')} />
+              <Input label="Model" value={draft.model} onChange={setD('model')} />
               {dty.specs.map(([k, label, ph]) => <Input key={k} label={label} value={draft[k]} onChange={setD(k)} placeholder={ph} />)}
               <Input label={dty.tagLabel} value={draft.sticker_id} onChange={setD('sticker_id')} />
               <Input label={dty.by} value={draft.done_by} onChange={setD('done_by')} placeholder={dty.byPh} />
@@ -587,7 +587,7 @@ export default function Tools() {
             <Input label={ty.doneOn} type="date" value={dlg.date} onChange={setG('date')} />
             <Input label={ty.exp} type="date" value={dlg.expires} onChange={setG('expires')} />
             <Input label={ty.by} value={dlg.done_by} onChange={setG('done_by')} placeholder={ty.byPh} />
-            <Input label={ty.tagLabel + ' (new)'} value={dlg.sticker_id} onChange={setG('sticker_id')} />
+            <Input label={ty.tagLabel} value={dlg.sticker_id} onChange={setG('sticker_id')} />
           </div>
           <div style={{ marginTop: '0.9rem' }}>
             <span style={C.lbl}>Photo of the new {ty.stickerLabel.toLowerCase()} (optional)</span>

@@ -66,7 +66,7 @@ Deno.serve(async (req) => {
     const size = RIGGING.has(t.tool_type) ? t.capacity : t.range_text
     const what = [t.make, size].filter(Boolean).join(" ")
     const late = t.expires < today ? `EXPIRED ${fmt(t.expires)} — do not use` : `${check} expires ${fmt(t.expires)}`
-    return `• ${t.name}${what ? ` (${what})` : ""}${t.sticker_id ? `, ID ${t.sticker_id}` : ""}\n  ${late}` +
+    return `• ${t.name}${what ? ` (${what})` : ""}${t.sticker_id ? `, S/N ${t.sticker_id}` : ""}\n  ${late}` +
       (t.last_done ? `\n  Last ${check === "calibration" ? "calibrated" : "inspected"} ${fmt(t.last_done)}${t.done_by ? ` by ${t.done_by}` : ""}` : "") +
       `\n  ${APP_URL}?tool=${t.id}`
   })

@@ -6,12 +6,12 @@
 const CAL = {
   check: 'calibration', Check: 'Calibration', by: 'Calibrated by', last: 'Last calibrated', exp: 'Calibration expires',
   doneOn: 'Calibrated on', doneWord: 'Calibrated', sendBtn: 'Sent out for calibration', outWord: 'Out for calibration',
-  tagLabel: 'ID on calibration sticker', stickerLabel: 'Calibration sticker', byPh: 'e.g. Land & Sea (tech DH)',
+  tagLabel: 'Serial Number', stickerLabel: 'Calibration sticker', byPh: 'e.g. Land & Sea (tech DH)',
 }
 const INSP = {
   check: 'inspection', Check: 'Inspection', by: 'Inspected by', last: 'Last inspected', exp: 'Inspection expires',
   doneOn: 'Inspected on', doneWord: 'Inspected', sendBtn: 'Sent out for inspection', outWord: 'Out for inspection',
-  tagLabel: 'Inspection tag / certificate no.', stickerLabel: 'Inspection tag', byPh: 'e.g. the lifting inspection company',
+  tagLabel: 'Serial Number', stickerLabel: 'Inspection tag', byPh: 'e.g. the lifting inspection company',
 }
 
 export const CATS = {
@@ -54,10 +54,10 @@ export function specText(t) {
   }).filter(Boolean).join(' · ')
 }
 
-// e.g. "Outside micrometer, digital (Asimeto 6–7 in, ID 081224903)"
+// e.g. "Outside micrometer, digital (Asimeto 6–7 in, S/N 081224903)"
 export function toolLabel(t) {
   const inner = [t.make, specSummary(t)].filter(Boolean).join(' ')
-  const id = t.sticker_id ? 'ID ' + t.sticker_id : ''
+  const id = t.sticker_id ? 'S/N ' + t.sticker_id : ''
   const bits = [inner, id].filter(Boolean).join(', ')
   return t.name + (bits ? ' (' + bits + ')' : '')
 }

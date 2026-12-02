@@ -37,7 +37,7 @@ test('reminder once per expiry, only for tools in use', () => {
 })
 
 test('labels and words per kind', () => {
-  assert.equal(toolLabel(mic()), 'Outside micrometer, digital (Asimeto 6–7 in, ID 081224903)')
+  assert.equal(toolLabel(mic()), 'Outside micrometer, digital (Asimeto 6–7 in, S/N 081224903)')
   const chain = { tool_type: 'chain', name: 'Chain block', capacity: '2 t', status: 'active', expires: '2026-11-01' }
   assert.equal(specSummary(chain), '2 t')
   assert.equal(typeOf(chain).cat, 'rigging')
