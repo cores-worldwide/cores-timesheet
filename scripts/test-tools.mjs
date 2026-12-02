@@ -1,0 +1,68 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf } from '../src/utils/tools.js'
+import { buildToolsReport } from '../src/utils/toolsPdf.js'
+
+const T = '2026-12-01'
+const mic = (o = {}) => ({ id: 'x', tool_type: 'measuring', name: 'Outside micrometer, digital', make: 'Asimeto', range_text: '6–7 in', sticker_id: '081224903', status: 'active', expires: '2027-09-24', ...o })
+
+test('status from the expiry date', () => {
+  assert.equal(statusOf(mic(), T).key, 'ok')
+  assert.equal(statusOf(mic({ expires: '2027-01-01' }), T).key, 'soon')       // 31 days
+  assert.equal(statusOf(mic({ expires: '2027-01-02' }), T).key, 'ok')         // 32 days
+  assert.equal(statusOf(mic({ expires: '2026-12-01' }), T).key, 'soon')       // expires today: still in date
+  assert.equal(statusOf(mic({ expires: '2026-11-30' }), T).key, 'overdue')
+  assert.equal(statusOf(mic({ expires: null }), T).key, 'nodate')
+})
+
+test('repair, out and retired win over dates', () => {
+  assert.equal(statusOf(mic({ status: 'repair', expires: '2020-01-01' }), T).key, 'repair')
+  assert.equal(statusOf(mic({ status: 'cal', expires: '2020-01-01' }), T).key, 'cal')
+  assert.equal(statusOf(mic({ status: 'retired' }), T).key, 'retired')
+  assert.equal(statusOf(mic({ status: 'cal' }), T).text, 'Out for calibration')
+  assert.equal(statusOf({ ...mic({ status: 'cal' }), tool_type: 'chain' }, T).text, 'Out for inspection')
+})
+
+test('reminder once per expiry, only for tools in use', () => {
+  assert.equal(needsReminder(mic({ expires: '2026-12-31' }), T), true)
+  assert.equal(needsReminder(mic({ expires: '2026-12-31', reminded_for_expires: '2026-12-31' }), T), false)
+  assert.equal(needsReminder(mic({ expires: '2027-12-31', reminded_for_expires: '2026-12-31' }), T), false) // new date, too far out
+  assert.equal(needsReminder(mic({ expires: '2026-05-31' }), T), true)  // already overdue, never reminded
+  assert.equal(needsReminder(mic({ expires: '2026-12-31', status: 'repair' }), T), false)
+  assert.equal(needsReminder(mic({ expires: '2026-12-31', status: 'cal' }), T), false)
+  assert.equal(needsReminder(mic({ expires: '2026-12-31', status: 'retired' }), T), false)
+  assert.equal(needsReminder(mic({ expires: '2026-12-31', deleted_at: '2026-12-01T00:00:00Z' }), T), false)
+  assert.equal(needsReminder(mic({ expires: null }), T), false)
+  assert.equal(needsReminder(mic({ expires: '2027-01-02' }), T), false)
+})
+
+test('labels and words per kind', () => {
+  assert.equal(toolLabel(mic()), 'Outside micrometer, digital (Asimeto 6–7 in, ID 081224903)')
+  const chain = { tool_type: 'chain', name: 'Chain block', capacity: '2 t', status: 'active', expires: '2026-11-01' }
+  assert.equal(specSummary(chain), '2 t')
+  assert.equal(typeOf(chain).cat, 'rigging')
+  assert.match(actionText(chain, T), /inspection expired Nov 1, 2026/)
+  assert.match(actionText(mic({ status: 'repair', status_date: '2026-12-01', status_where: 'the shop' }), T), /out of service since Dec 1, 2026/)
+  assert.equal(actionText(mic(), T), '')
+})
+
+test('dates', () => {
+  assert.equal(addYears('2026-09-24', 1), '2027-09-24')
+  assert.equal(addMonths('2027-09-24', -1), '2027-08-24')
+})
+
+test('sort puts overdue and repair first', () => {
+  const list = sortTools([mic({ id: 'a' }), mic({ id: 'b', status: 'repair' }), mic({ id: 'c', expires: '2026-01-01' }), mic({ id: 'd', status: 'retired' })], T)
+  assert.deepEqual(list.map((t) => t.id), ['c', 'b', 'a', 'd'])
+})
+
+test('status report PDF builds, and runs to a second page when long', () => {
+  const one = buildToolsReport([mic(), mic({ id: 'r', status: 'retired', status_date: '2026-11-01', status_reason: 'Lost' })], T)
+  assert.equal(one.getNumberOfPages(), 1)
+  const eighteen = buildToolsReport(Array.from({ length: 18 }, (_, i) => mic({ id: 'e' + i })), T)
+  assert.equal(eighteen.getNumberOfPages(), 1)  // a status word must never wrap letter by letter onto extra pages
+  const many = Array.from({ length: 40 }, (_, i) => mic({ id: 'm' + i, range_text: i + '–' + (i + 1) + ' in' }))
+  const doc = buildToolsReport(many, T)
+  assert.ok(doc.getNumberOfPages() >= 2)
+  assert.ok(doc.output('arraybuffer').byteLength > 1000)
+})
