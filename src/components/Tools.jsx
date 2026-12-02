@@ -63,6 +63,7 @@ function Input({ label, value, onChange, type = 'text', placeholder, wide, note 
 // Type-dependent naming boxes (Jim, 2026-12-02): Kind (+ Digital / analog for
 // micrometers) for the common types, a typed description for Crane / Other.
 function NameFields({ v, set, ty }) {
+  if (ty.fixedName) return null
   if (!ty.kinds) return <Input label="Description *" value={v.name} onChange={set('name')} placeholder={ty.namePh} />
   return (
     <>

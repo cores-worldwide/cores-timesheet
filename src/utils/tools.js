@@ -27,6 +27,13 @@ export const TYPES = {
   torque: { ...CAL, cat: 'measure', key: 'torque', label: 'Torque wrench', plural: 'Torque wrenches', namePh: 'e.g. Click-type torque wrench',
     kinds: ['Click', 'Dial', 'Digital'],
     specs: [['range_text', 'Range', 'e.g. 60–600 ft-lb'], ['drive_size', 'Drive size', 'e.g. 1/2 in'], ['accuracy', 'Accuracy', 'e.g. ±4%']] },
+  bore: { ...CAL, cat: 'measure', key: 'bore', label: 'Bore gauge', plural: 'Bore gauges', namePh: 'e.g. Dial bore gauge',
+    kinds: ['Dial', 'Digital'],
+    specs: [['range_text', 'Range', 'e.g. 2–6 in'], ['resolution', 'Reads to', 'e.g. 0.0001 in']] },
+  // Jim, 2026-12-02: shop name for now; he'll rename it later.
+  finger: { ...CAL, cat: 'measure', key: 'finger', label: 'Finger fucker', plural: 'Finger fuckers', namePh: '',
+    fixedName: true,
+    specs: [['range_text', 'Range', 'e.g. 1–2 in'], ['resolution', 'Reads to', 'e.g. 0.0005 in']] },
   measureOther: { ...CAL, cat: 'measure', key: 'measureOther', label: 'Other measuring tool', plural: 'Other measuring', namePh: 'e.g. Dial bore gauge',
     specs: [['range_text', 'Range', 'e.g. 2–6 in'], ['resolution', 'Reads to / accuracy', 'e.g. 0.0001 in']] },
   chain: { ...INSP, cat: 'rigging', key: 'chain', label: 'Chain block', plural: 'Chain blocks', namePh: 'e.g. Manual chain block',
@@ -47,7 +54,7 @@ export const READOUTS = [['analog', 'Analog'], ['digital', 'Digital']]
 // Jim, 2026-12-02: micrometers, torque wrenches and chain blocks are named
 // from Type + Kind (+ digital/analog), not typed. Crane and "Other" types keep
 // the typed description. Same rule as the 20261202120000 migration.
-export function hasKinds(t) { return !!typeOf(t).kinds }
+export function hasKinds(t) { const ty = typeOf(t); return !!(ty.kinds || ty.fixedName) }
 // The kind / readout / name to store for a tool being saved.
 export function namingFields(t) {
   const ty = typeOf(t)
@@ -59,6 +66,7 @@ export function namingFields(t) {
 }
 export function buildName(t) {
   const ty = typeOf(t)
+  if (ty.fixedName) return ty.label
   if (!ty.kinds) return (t.name || '').trim()
   const kind = ty.kinds.includes(t.kind) ? t.kind : ''
   const base = kind ? kind + ' ' + ty.label.toLowerCase() : ty.label
