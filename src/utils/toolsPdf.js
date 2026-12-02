@@ -66,7 +66,7 @@ export function buildToolsReport(tools, today) {
   y += 14
 
   // Table
-  const cols = [['Tool', 150], ['Make / model', 104], ['Size / range', 62], ['Serial Number', 66], ['Calibrated / inspected by', 118], ['Last done', 62], ['Expires', 82], ['Status', 0]]
+  const cols = [['Tool', 126], ['Make', 72], ['Model', 72], ['Size / range', 56], ['Serial Number', 64], ['Calibrated / inspected by', 114], ['Last done', 58], ['Expires', 74], ['Status', 0]]
   const used = cols.reduce((a, [, w]) => a + w, 0)
   cols[cols.length - 1][1] = W - 2 * M - used
   if (cols[cols.length - 1][1] < 60) throw new Error('Status report columns are too wide for the page')
@@ -82,7 +82,7 @@ export function buildToolsReport(tools, today) {
   doc.setFontSize(8.5)
   for (const { t, s } of inUse) {
     const cells = [
-      t.name, [t.make, t.model].filter(Boolean).join(' ') || '—', specSummary(t) || '—', t.sticker_id || '—', t.done_by || '—',
+      t.name, t.make || '—', t.model || '—', specSummary(t) || '—', t.sticker_id || '—', t.done_by || '—',
       fmtDate(t.last_done), fmtDate(t.expires) + (s.key === 'repair' ? ' (sent for repair)' : ''), REPORT_STATUS[s.key],
     ]
     doc.setFont('helvetica', 'normal')
@@ -93,8 +93,8 @@ export function buildToolsReport(tools, today) {
     let x = M
     wrapped.forEach((w, i) => {
       w.forEach((line, n) => {
-        doc.setFont('helvetica', i === 0 || i === 7 ? 'bold' : 'normal')
-        doc.setTextColor(...(i === 7 ? COLOR[s.key] : INK))
+        doc.setFont('helvetica', i === 0 || i === 8 ? 'bold' : 'normal')
+        doc.setTextColor(...(i === 8 ? COLOR[s.key] : INK))
         doc.setFontSize(8.5)
         doc.text(line, x + 3, y + n * 10)
       })

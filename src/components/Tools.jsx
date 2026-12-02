@@ -283,7 +283,7 @@ export default function Tools() {
               <option key={x.key} value={x.key}>{x.plural} ({inUse.filter((r) => r.ty.key === x.key).length})</option>
             ))}
           </select>
-          <input style={{ ...C.inp, maxWidth: 340 }} type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tool, make, range, sticker ID…" aria-label="Search tools" />
+          <input style={{ ...C.inp, maxWidth: 340 }} type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tool, make, model, range, serial number…" aria-label="Search tools" />
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
             {pills.map(([k, label]) => (
               <button key={k} type="button" onClick={() => setFilter(k)} style={{ padding: '0.4rem 0.85rem', borderRadius: 999, border: `1px solid ${filter === k ? '#0066cc' : '#c5c9d1'}`, background: filter === k ? '#0066cc' : '#fff', color: filter === k ? '#fff' : '#333', fontSize: '0.88rem', minHeight: 38, cursor: 'pointer', fontFamily: 'inherit' }}>{label}</button>
@@ -295,7 +295,7 @@ export default function Tools() {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.92rem', minWidth: 1000 }}>
             <thead>
               <tr style={{ background: '#f7f8fa', textAlign: 'left', color: '#555' }}>
-                {['Tool', 'Make / model', 'Size / range', 'Serial Number', 'Calibrated / inspected by', 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
+                {['Tool', 'Make', 'Model', 'Size / range', 'Serial Number', 'Calibrated / inspected by', 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
               </tr>
             </thead>
             <tbody>
@@ -314,7 +314,8 @@ export default function Tools() {
                         </div>
                       </div>
                     </td>
-                    <td style={C.td}>{[t.make, t.model].filter(Boolean).join(' ') || '—'}</td>
+                    <td style={C.td}>{t.make || '—'}</td>
+                    <td style={C.td}>{t.model || '—'}</td>
                     <td style={C.td}>{specSummary(t) || '—'}</td>
                     <td style={{ ...C.td, color: '#555' }}>{t.sticker_id || '—'}</td>
                     <td style={C.td}>{t.done_by || '—'}</td>
