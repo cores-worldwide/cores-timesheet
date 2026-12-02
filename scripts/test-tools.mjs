@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf } from '../src/utils/tools.js'
+import { buildName, namingFields, statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf } from '../src/utils/tools.js'
 import { buildToolsReport } from '../src/utils/toolsPdf.js'
 
 const T = '2026-12-01'
@@ -65,4 +65,15 @@ test('status report PDF builds, and runs to a second page when long', () => {
   const doc = buildToolsReport(many, T)
   assert.ok(doc.getNumberOfPages() >= 2)
   assert.ok(doc.output('arraybuffer').byteLength > 1000)
+})
+
+test('name built from type, kind and digital/analog', () => {
+  assert.equal(buildName({ tool_type: 'measuring', kind: 'Outside', readout: 'digital' }), 'Outside micrometer, digital')
+  assert.equal(buildName({ tool_type: 'measuring', kind: 'Inside', readout: 'analog' }), 'Inside micrometer, analog')
+  assert.equal(buildName({ tool_type: 'measuring' }), 'Micrometer')
+  assert.equal(buildName({ tool_type: 'torque', kind: 'Click' }), 'Click torque wrench')
+  assert.equal(buildName({ tool_type: 'chain', kind: 'Electric' }), 'Electric chain block')
+  assert.equal(buildName({ tool_type: 'crane', name: ' Gantry crane ' }), 'Gantry crane')
+  // a kind from another type is dropped when the type changes
+  assert.deepEqual(namingFields({ tool_type: 'torque', kind: 'Outside', readout: 'digital' }), { kind: null, readout: null, name: 'Torque wrench' })
 })

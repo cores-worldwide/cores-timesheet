@@ -1,9 +1,8 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
-  CATS, TYPES, PHOTO_SLOTS, SPEC_COLUMNS, typeOf, specSummary, specText, toolLabel, statusOf, actionText,
-  sortTools, fmtDate, todayIso, addYears, addMonths, slotLabel,
-} from '../utils/tools'
+  CATS, TYPES, PHOTO_SLOTS, SPEC_COLUMNS, typeOf, specSummary, specText, toolLabel, statusOf,
+  sortTools, fmtDate, todayIso, addYears, addMonths, slotLabel, CERT_ACCEPT, isImageFile, READOUTS, hasKinds, buildName, namingFields } from '../utils/tools'
 import { loadTools, createTool, updateTool, addPhoto, originalUrl } from '../utils/toolsApi'
 import { downloadToolsReport } from '../utils/toolsPdf'
 import { getAdminName } from './PasswordGate'
@@ -26,8 +25,8 @@ const btn = (bg, fg = '#fff', border = bg) => ({ ...C.btn, background: bg, color
 const B = { primary: btn('#0066cc'), plain: btn('#fff', '#0066cc', '#0066cc'), purple: btn('#5b3a9e'), grey: btn('#fff', '#444', '#777'), red: btn('#a8281c') }
 
 const RETIRE_WHY = ['Worn out', 'Broken — not worth repairing', 'Failed calibration or inspection', 'Lost', 'Replaced', 'Sold or given away', 'Other']
-const EMPTY_FORM = { tool_type: 'measuring', name: '', make: '', model: '', range_text: '', resolution: '', drive_size: '', accuracy: '', capacity: '', lift: '', sticker_id: '', done_by: '', last_done: '', expires: '', notes: '' }
-const DRAFT_KEYS = ['tool_type', 'name', 'make', 'model', ...SPEC_COLUMNS, 'sticker_id', 'done_by', 'last_done', 'expires', 'notes']
+const EMPTY_FORM = { tool_type: 'measuring', kind: '', readout: '', name: '', make: '', model: '', range_text: '', resolution: '', drive_size: '', accuracy: '', capacity: '', lift: '', sticker_id: '', done_by: '', last_done: '', expires: '', notes: '' }
+const DRAFT_KEYS = ['tool_type', 'kind', 'readout', 'name', 'make', 'model', ...SPEC_COLUMNS, 'sticker_id', 'done_by', 'last_done', 'expires', 'notes']
 const clean = (v) => (typeof v === 'string' ? (v.trim() || null) : v || null)
 
 function Dialog({ title, children, onClose, width = 560 }) {
@@ -61,6 +60,30 @@ function Input({ label, value, onChange, type = 'text', placeholder, wide, note 
   )
 }
 
+// Type-dependent naming boxes (Jim, 2026-12-02): Kind (+ Digital / analog for
+// micrometers) for the common types, a typed description for Crane / Other.
+function NameFields({ v, set, ty }) {
+  if (!ty.kinds) return <Input label="Description *" value={v.name} onChange={set('name')} placeholder={ty.namePh} />
+  return (
+    <>
+      <Field label="Kind">
+        <select style={{ ...C.inp, marginTop: '0.25rem', fontWeight: 400 }} value={ty.kinds.includes(v.kind) ? v.kind : ''} onChange={(e) => set('kind')(e.target.value)}>
+          <option value="">— choose —</option>
+          {ty.kinds.map((k) => <option key={k} value={k}>{k}</option>)}
+        </select>
+      </Field>
+      {ty.readout && (
+        <Field label="Digital / analog">
+          <select style={{ ...C.inp, marginTop: '0.25rem', fontWeight: 400 }} value={v.readout || ''} onChange={(e) => set('readout')(e.target.value)}>
+            <option value="">— choose —</option>
+            {READOUTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          </select>
+        </Field>
+      )}
+    </>
+  )
+}
+
 function TypeSelect({ value, onChange }) {
   return (
     <select style={{ ...C.inp, marginTop: '0.25rem', fontWeight: 400 }} value={value} onChange={(e) => onChange(e.target.value)}>
@@ -81,11 +104,11 @@ function Buttons({ children }) {
   return <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: '0.5rem', marginTop: '1.2rem' }}>{children}</div>
 }
 
-function PhotoPick({ label, onFile, busy }) {
+function PhotoPick({ label, onFile, busy, accept = 'image/*' }) {
   return (
     <label style={{ color: '#0066cc', textDecoration: 'underline', cursor: busy ? 'wait' : 'pointer', fontSize: '0.85rem' }}>
       {label}
-      <input type="file" accept="image/*" disabled={busy} style={{ display: 'none' }} onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) onFile(f) }} />
+      <input type="file" accept={accept} disabled={busy} style={{ display: 'none' }} onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) onFile(f) }} />
     </label>
   )
 }
@@ -101,12 +124,12 @@ function photoList(t) {
   return out
 }
 function thumbOf(t) {
-  const pick = (s) => [...t.photos].reverse().find((x) => x.slot === s)
+  const pick = (s) => [...t.photos].reverse().find((x) => x.slot === s && isImageFile(x))
   return (pick('open') || pick('closed') || pick('extra') || pick('sticker') || {}).url || ''
 }
 
 function PhotoViewer({ tool, start, onClose }) {
-  const list = photoList(tool).filter((x) => x.photo)
+  const list = photoList(tool).filter((x) => x.photo && isImageFile(x.photo))
   const [i, setI] = useState(Math.max(0, list.findIndex((x) => x.photo.id === start)))
   const cur = list[i]
   useEffect(() => {
@@ -217,15 +240,15 @@ export default function Tools() {
   // ---------------- add tool ----------------
   const fty = typeOf(form)
   const saveNew = () => {
-    if (!form.name.trim()) return setError('Enter the tool name.')
+    if (!hasKinds(form) && !form.name.trim()) return setError('Enter a description of the tool.')
     if (!form.expires) return setError(`Enter when the ${fty.check} expires (from the ${fty.stickerLabel.toLowerCase()}).`)
     run(async () => {
-      const fields = Object.fromEntries(DRAFT_KEYS.map((k) => [k, clean(form[k])]))
+      const fields = { ...Object.fromEntries(DRAFT_KEYS.map((k) => [k, clean(form[k])])), ...namingFields(form) }
       const created = await createTool({ ...fields, category: fty.cat, status: 'active' },
         { date: today, what: 'Added to the Tools tab' + (form.last_done ? ' · ' + fty.last.toLowerCase() + ' ' + fmtDate(form.last_done) + ', expires ' + fmtDate(form.expires) : ''), done_by: clean(form.done_by) })
       for (const [slot, file] of Object.entries(formPhotos)) await addPhoto({ ...created, photos: [] }, slot, file, slotLabel(slot, created))
       setForm(EMPTY_FORM); setFormPhotos({}); setFilter('all'); setSearch(''); setTypeFilter('all'); setCat('all')
-    }, `Added "${form.name.trim()}".`)
+    }, `Added "${buildName(form)}".`)
   }
   const setF = (k) => (v) => setForm((f) => {
     const next = { ...f, [k]: v }
@@ -236,7 +259,6 @@ export default function Tools() {
 
   // ---------------- list ----------------
   if (!tool) {
-    const actions = inUse.map((r) => actionText(r.t, today)).filter(Boolean)
     return (
       <main style={{ maxWidth: 1180, margin: '0 auto', padding: '1.5rem 1.5rem 2.5rem' }}>
         {flash && <div role="status" style={{ background: '#e6f4ea', border: '1px solid #b7dfc2', color: '#1e6b34', padding: '0.6rem 0.9rem', borderRadius: 6, marginBottom: '1rem' }}>{flash}</div>}
@@ -269,12 +291,6 @@ export default function Tools() {
           ))}
         </div>
 
-        {actions.length > 0 && filter === 'all' && !q && (
-          <section style={{ ...C.card, borderColor: '#f1c0bb', background: '#fffafa', marginBottom: '1.25rem' }}>
-            <h2 style={{ margin: '0 0 0.4rem', fontSize: '1.05rem' }}>Needs action</h2>
-            <ul style={{ margin: 0, paddingLeft: '1.2rem', lineHeight: 1.55 }}>{actions.map((a) => <li key={a}>{a}</li>)}</ul>
-          </section>
-        )}
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', alignItems: 'center', marginBottom: '0.9rem' }}>
           <select style={{ ...C.inp, maxWidth: 230 }} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} aria-label="Tool type">
@@ -332,7 +348,7 @@ export default function Tools() {
 
         {modal === 'add' && (
           <Dialog title="Add tool" width={720} onClose={closeModal}>
-            <span style={C.lbl}>Kind</span>
+            <span style={C.lbl}>Group</span>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.5rem', marginBottom: '0.8rem' }}>
               {Object.values(CATS).map((c) => {
                 const on = fty.cat === c.key
@@ -352,7 +368,7 @@ export default function Tools() {
               })}
             </div>
             <div style={C.grid2}>
-              <Input wide label="Tool name *" value={form.name} onChange={setF('name')} placeholder={fty.namePh} />
+              <NameFields v={form} set={setF} ty={fty} />
               <Input label="Make" value={form.make} onChange={setF('make')} />
               <Input label="Model" value={form.model} onChange={setF('model')} />
               {fty.specs.map(([k, label, ph]) => <Input key={k} label={label} value={form[k]} onChange={setF(k)} placeholder={ph} />)}
@@ -368,9 +384,9 @@ export default function Tools() {
                 const label = slotLabel(slot, form)
                 return (
                   <div key={slot}>
-                    <span style={C.lbl}>Photo: {label.toLowerCase()}</span>
+                    <span style={C.lbl}>{slot === 'cert' ? 'Certification (PDF, Word, Excel or photo)' : 'Photo: ' + label.toLowerCase()}</span>
                     {f && <div style={{ fontSize: '0.82rem', color: '#1e6b34', marginBottom: '0.2rem' }}>✓ {f.name}</div>}
-                    <PhotoPick label={f ? 'Change photo' : 'Add photo'} onFile={(file) => setFormPhotos((p) => ({ ...p, [slot]: file }))} />
+                    <PhotoPick accept={slot === 'cert' ? CERT_ACCEPT : 'image/*'} label={f ? 'Change' : slot === 'cert' ? 'Add certification' : 'Add photo'} onFile={(file) => setFormPhotos((p) => ({ ...p, [slot]: file }))} />
                   </div>
                 )
               })}
@@ -415,10 +431,11 @@ export default function Tools() {
   if (retired) banner = { bg: '#f0f0f0', border: '#d0d0d0', fg: '#555', title: 'Retired — no longer in use.', line1: 'Retired ' + fmtDate(t.status_date) + (t.status_reason ? ' · ' + t.status_reason : '') + '.', line2: 'No reminders. Kept here so its photos and ' + ty.check + ' history stay on record.', btn: 'Put back in use', act: openBack }
 
   const saveDetail = () => {
-    if (!draft.name.trim()) return setError('The tool needs a name.')
+    if (!hasKinds(draft) && !(draft.name || '').trim()) return setError('Enter a description of the tool.')
     const nty = typeOf(draft)
-    const fields = { ...Object.fromEntries(DRAFT_KEYS.map((k) => [k, clean(draft[k])])), category: nty.cat }
-    const changed = DRAFT_KEYS.filter((k) => (draft[k] || '') !== (t[k] || ''))
+    const fields = { ...Object.fromEntries(DRAFT_KEYS.map((k) => [k, clean(draft[k])])), ...namingFields(draft), category: nty.cat }
+    const changed = DRAFT_KEYS.filter((k) => k !== 'name' && (fields[k] || '') !== (t[k] || ''))
+    if (fields.name !== t.name && !changed.includes('kind') && !changed.includes('readout')) changed.push('name')
     run(() => updateTool(t.id, fields, { date: today, what: 'Details edited: ' + changed.map((k) => k.replace('_text', '').replace(/_/g, ' ')).join(', ') }), 'Saved.')
   }
   const confirmCalOut = () => {
@@ -451,7 +468,12 @@ export default function Tools() {
     await updateTool(t.id, { deleted_at: new Date().toISOString(), deleted_by_name: getAdminName() || null }, { date: today, what: 'Deleted (added by mistake)' })
     goTool(null)
   }, `Deleted "${t.name}".`)
-  const pickPhoto = (slot, label) => (file) => run(() => addPhoto(t, slot, file, label), 'Photo saved.')
+  // Non-photo files (e.g. a PDF certification) open in a new tab.
+  const openFile = async (photo) => {
+    const tab = window.open('', '_blank')
+    try { const url = await originalUrl(photo); if (tab) tab.location.href = url; else window.location.href = url } catch (e) { tab?.close(); setError('Could not open the file: ' + e.message) }
+  }
+  const pickPhoto = (slot, label) => (file) => run(() => addPhoto(t, slot, file, label), 'Saved.')
 
   const last = t.history.find((h) => h.done_by)
   const remindDate = t.expires ? addMonths(t.expires, -1) : null
@@ -489,28 +511,36 @@ export default function Tools() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '0.8rem' }}>
             {photoList(t).map(({ slot, label, photo }, n) => (
               <figure key={photo?.id || slot + n} style={{ margin: 0 }}>
-                {photo
+                {photo && !isImageFile(photo)
+                  ? <button type="button" aria-label={'Open ' + label} onClick={() => openFile(photo)} style={{ width: '100%', aspectRatio: '4 / 3', border: '1px solid #ccd0d7', borderRadius: 6, background: '#f7f8fa', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.3rem', cursor: 'pointer', fontFamily: 'inherit', color: '#0b4f99', padding: '0.5rem', boxSizing: 'border-box' }}>
+                    <span style={{ fontSize: '1.8rem' }} aria-hidden="true">📄</span>
+                    <span style={{ fontSize: '0.8rem', wordBreak: 'break-all', textAlign: 'center' }}>{photo.file_name || 'Open file'}</span>
+                  </button>
+                  : photo
                   ? <button type="button" aria-label={'Enlarge ' + label} onClick={() => setViewer({ toolId: t.id, photoId: photo.id })} style={{ padding: 0, border: 'none', background: 'none', width: '100%', cursor: 'zoom-in', display: 'block' }}>
                     <img src={photo.url} alt={label} style={{ width: '100%', aspectRatio: '4 / 3', objectFit: slot === 'sticker' || slot === 'cert' ? 'contain' : 'cover', background: '#f2f2f2', borderRadius: 6, display: 'block' }} />
                   </button>
                   : <div style={{ width: '100%', aspectRatio: '4 / 3', border: '2px dashed #ccd0d7', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#777', fontSize: '0.85rem', boxSizing: 'border-box' }}>No photo yet</div>}
                 <figcaption style={{ marginTop: '0.4rem', fontSize: '0.85rem', color: '#444', display: 'flex', justifyContent: 'space-between', gap: '0.4rem', flexWrap: 'wrap' }}>
                   <span>{label}</span>
-                  {slot !== 'extra' && <PhotoPick busy={busy} label={photo ? 'Replace' : 'Add photo'} onFile={pickPhoto(slot, label)} />}
+                  {slot !== 'extra' && <PhotoPick busy={busy} accept={slot === 'cert' ? CERT_ACCEPT : 'image/*'} label={photo ? 'Replace' : slot === 'cert' ? 'Add certification' : 'Add photo'} onFile={pickPhoto(slot, label)} />}
                 </figcaption>
               </figure>
             ))}
           </div>
-          <div style={{ marginTop: '0.8rem' }}><PhotoPick busy={busy} label="+ Add another photo" onFile={pickPhoto('extra', 'Extra photo')} /></div>
-          <p style={{ margin: '0.6rem 0 0', fontSize: '0.8rem', color: '#666' }}>Photos are kept exactly as taken; a replaced photo is kept on record too.</p>
+          <div style={{ marginTop: '0.8rem', display: 'flex', flexWrap: 'wrap', gap: '1.2rem' }}>
+            <PhotoPick busy={busy} label="+ Add another photo" onFile={pickPhoto('extra', 'Extra photo')} />
+            <PhotoPick busy={busy} accept={CERT_ACCEPT} label={photoList(t).find((x) => x.slot === 'cert')?.photo ? '+ Replace certification' : '+ Add certification'} onFile={pickPhoto('cert', slotLabel('cert', t))} />
+          </div>
+          <p style={{ margin: '0.6rem 0 0', fontSize: '0.8rem', color: '#666' }}>Photos and files are kept exactly as added; a replaced one is kept on record too. Certification can be a PDF, Word or Excel file, or a photo.</p>
         </section>
 
         {draft && (
           <section style={{ ...C.card, flex: '1 1 420px', minWidth: 0 }}>
             <h2 style={{ margin: '0 0 0.8rem', fontSize: '1.05rem' }}>Details</h2>
             <div style={C.grid2}>
-              <Input label="Tool name" value={draft.name} onChange={setD('name')} />
               <Field label="Type"><TypeSelect value={draft.tool_type} onChange={setD('tool_type')} /></Field>
+              <NameFields v={draft} set={setD} ty={dty} />
               <Input label="Make" value={draft.make} onChange={setD('make')} />
               <Input label="Model" value={draft.model} onChange={setD('model')} />
               {dty.specs.map(([k, label, ph]) => <Input key={k} label={label} value={draft[k]} onChange={setD(k)} placeholder={ph} />)}

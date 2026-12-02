@@ -22,12 +22,15 @@ export const CATS = {
 // specs: [column, label, placeholder]
 export const TYPES = {
   measuring: { ...CAL, cat: 'measure', key: 'measuring', label: 'Micrometer', plural: 'Micrometers', namePh: 'e.g. Outside micrometer, digital',
+    kinds: ['Outside', 'Inside', 'Depth'], readout: true,
     specs: [['range_text', 'Range', 'e.g. 0–1 in'], ['resolution', 'Reads to', 'e.g. 0.00005 in']] },
   torque: { ...CAL, cat: 'measure', key: 'torque', label: 'Torque wrench', plural: 'Torque wrenches', namePh: 'e.g. Click-type torque wrench',
+    kinds: ['Click', 'Dial', 'Digital'],
     specs: [['range_text', 'Range', 'e.g. 60–600 ft-lb'], ['drive_size', 'Drive size', 'e.g. 1/2 in'], ['accuracy', 'Accuracy', 'e.g. ±4%']] },
   measureOther: { ...CAL, cat: 'measure', key: 'measureOther', label: 'Other measuring tool', plural: 'Other measuring', namePh: 'e.g. Dial bore gauge',
     specs: [['range_text', 'Range', 'e.g. 2–6 in'], ['resolution', 'Reads to / accuracy', 'e.g. 0.0001 in']] },
   chain: { ...INSP, cat: 'rigging', key: 'chain', label: 'Chain block', plural: 'Chain blocks', namePh: 'e.g. Manual chain block',
+    kinds: ['Manual', 'Electric'],
     specs: [['capacity', 'Capacity (WLL)', 'e.g. 2 t'], ['lift', 'Lift height', 'e.g. 3 m']] },
   crane: { ...INSP, cat: 'rigging', key: 'crane', label: 'Crane', plural: 'Cranes', namePh: 'e.g. Portable gantry crane',
     specs: [['capacity', 'Capacity (WLL)', 'e.g. 5 t'], ['lift', 'Span / reach', 'e.g. 6 m']] },
@@ -38,6 +41,30 @@ export const TYPES = {
 export const SPEC_COLUMNS = ['range_text', 'resolution', 'drive_size', 'accuracy', 'capacity', 'lift']
 
 export function typeOf(t) { return TYPES[t?.tool_type] || TYPES.measuring }
+
+export const READOUTS = [['analog', 'Analog'], ['digital', 'Digital']]
+
+// Jim, 2026-12-02: micrometers, torque wrenches and chain blocks are named
+// from Type + Kind (+ digital/analog), not typed. Crane and "Other" types keep
+// the typed description. Same rule as the 20261202120000 migration.
+export function hasKinds(t) { return !!typeOf(t).kinds }
+// The kind / readout / name to store for a tool being saved.
+export function namingFields(t) {
+  const ty = typeOf(t)
+  return {
+    kind: ty.kinds && ty.kinds.includes(t.kind) ? t.kind : null,
+    readout: ty.readout && (t.readout === 'digital' || t.readout === 'analog') ? t.readout : null,
+    name: buildName(t),
+  }
+}
+export function buildName(t) {
+  const ty = typeOf(t)
+  if (!ty.kinds) return (t.name || '').trim()
+  const kind = ty.kinds.includes(t.kind) ? t.kind : ''
+  const base = kind ? kind + ' ' + ty.label.toLowerCase() : ty.label
+  const ro = ty.readout && (t.readout === 'digital' || t.readout === 'analog') ? ', ' + t.readout : ''
+  return base + ro
+}
 
 // First spec, e.g. "6–7 in" or "2 t" — the "Range / size" column.
 export function specSummary(t) { return t[typeOf(t).specs[0][0]] || '' }
@@ -136,10 +163,22 @@ export const PHOTO_SLOTS = [
   ['closed', 'Case closed'],
   ['open', "Case open — what's inside"],
   ['sticker', 'Calibration sticker'],
-  ['cert', 'Certificate'],
+  ['cert', 'Certification'],
 ]
 export function slotLabel(slot, t) {
   if (slot === 'sticker') return typeOf(t).stickerLabel
   if (slot === 'extra') return 'Extra photo'
   return (PHOTO_SLOTS.find(([k]) => k === slot) || [slot, slot])[1]
 }
+
+// Certification files (Jim, 2026-12-02): PDFs, Word, Excel, text or photos.
+export const CERT_ACCEPT = 'image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt'
+const EXT_TYPES = { pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', csv: 'text/csv', txt: 'text/plain',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', heic: 'image/heic', heif: 'image/heif', webp: 'image/webp' }
+export function fileType(name, given) {
+  if (given) return given
+  const ext = String(name || '').split('.').pop().toLowerCase()
+  return EXT_TYPES[ext] || 'application/octet-stream'
+}
+export function isImageFile(photo) { return !!photo && (!!photo.display_path || String(photo.content_type || '').startsWith('image/')) }

@@ -1,6 +1,6 @@
 import { supabase } from '../supabaseClient'
 import { getAdminName } from '../components/PasswordGate'
-import { todayIso } from './tools'
+import { todayIso, fileType } from './tools'
 
 // Database + photo storage for the Tools tab. Tools, their photos and their
 // history live in "Cores".tools / tool_photos / tool_history; photos are in
@@ -14,7 +14,7 @@ const DISPLAY_MAX = 1600
 export async function loadTools() {
   const [t, p, h] = await Promise.all([
     db().from('tools').select('*').is('deleted_at', null),
-    db().from('tool_photos').select('id, tool_id, slot, storage_path, display_path, file_name, created_at').is('replaced_at', null).order('created_at'),
+    db().from('tool_photos').select('id, tool_id, slot, storage_path, display_path, file_name, content_type, created_at').is('replaced_at', null).order('created_at'),
     db().from('tool_history').select('*').order('event_date', { ascending: false }).order('created_at', { ascending: false }),
   ])
   for (const r of [t, p, h]) if (r.error) throw new Error(r.error.message)
@@ -76,11 +76,11 @@ export async function addPhoto(tool, slot, file, label) {
   const key = crypto.randomUUID()
   const base = `${tool.id}/${key}`
   const origPath = `${base}-original.${extOf(file)}`
-  const type = file.type || 'image/jpeg'
+  const type = fileType(file.name, file.type)
   const up = await supabase.storage.from(BUCKET).upload(origPath, file, { contentType: type, upsert: false })
   if (up.error) throw new Error(up.error.message)
   let displayPath = null
-  const small = await displayCopy(file)
+  const small = type.startsWith('image/') ? await displayCopy(file) : null
   if (small) {
     displayPath = `${base}-display.jpg`
     const up2 = await supabase.storage.from(BUCKET).upload(displayPath, small, { contentType: 'image/jpeg', upsert: false })
@@ -100,7 +100,8 @@ export async function addPhoto(tool, slot, file, label) {
   })
   if (error) throw new Error(error.message)
   const had = slot !== 'extra' && (tool.photos || []).some((p) => p.slot === slot)
-  await addHistory(tool.id, { date: todayIso(), what: (had ? 'Replaced photo: ' : 'Added photo: ') + label.toLowerCase() })
+  const noun = type.startsWith('image/') ? 'photo' : 'file'
+  await addHistory(tool.id, { date: todayIso(), what: (had ? 'Replaced ' : 'Added ') + noun + ': ' + label.toLowerCase() + (noun === 'file' && file.name ? ' (' + file.name + ')' : '') })
 }
 
 // Full-size original, for "Open original" in the photo viewer.
