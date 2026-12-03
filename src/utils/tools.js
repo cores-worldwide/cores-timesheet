@@ -43,6 +43,8 @@ export const TYPES = {
     specs: [['capacity', 'Capacity (WLL)', 'e.g. 2 t'], ['lift', 'Lift height', 'e.g. 3 m']] },
   crane: { ...INSP, cat: 'rigging', key: 'crane', label: 'Crane', plural: 'Cranes', namePh: 'e.g. Portable gantry crane',
     specs: [['capacity', 'Capacity (WLL)', 'e.g. 5 t'], ['lift', 'Span / reach', 'e.g. 6 m']] },
+  electricHoist: { ...INSP, cat: 'rigging', key: 'electricHoist', label: 'Electric Hoist', plural: 'Electric Hoists', namePh: 'e.g. Electric Hoist #1',
+    specs: [['capacity', 'Capacity (WLL)', 'e.g. 1/2 ton'], ['lift', 'Lift height', 'e.g. 3 m']] },
   forklift: { ...INSP, cat: 'forklift', key: 'forklift', label: 'Forklift', plural: 'Forklifts', namePh: 'e.g. Electric forklift',
     kinds: ['Electric', 'Propane', 'Diesel'],
     specs: [['capacity', 'Capacity', 'e.g. 5,000 lb'], ['lift', 'Lift height', 'e.g. 15 ft']] },
