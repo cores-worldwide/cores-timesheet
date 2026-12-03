@@ -122,6 +122,15 @@ export async function addPhoto(tool, slot, file, label, attempt = {}) {
   await addHistory(tool.id, { id: attempt.id, date: todayIso(), what: (had ? 'Replaced ' : 'Added ') + noun + ': ' + label.toLowerCase() + (noun === 'file' && file.name ? ' (' + file.name + ')' : '') })
 }
 
+// Use the same archival marker as replacement to hide the attachment.
+export async function removeToolPhoto(toolId, photo, label, eventId) {
+  const { error } = await db().from('tool_photos')
+    .update({ replaced_at: new Date().toISOString(), replaced_by_name: getAdminName() })
+    .eq('tool_id', toolId).eq('id', photo.id).is('replaced_at', null)
+  if (error) throw new Error(error.message)
+  await addHistory(toolId, { id: eventId, date: todayIso(), what: 'Removed from gallery: ' + label + (photo.file_name ? ' (' + photo.file_name + ')' : '') })
+}
+
 // Full-size original, for "Open original" in the photo viewer.
 export async function originalUrl(photo) {
   const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(photo.storage_path, 3600)
