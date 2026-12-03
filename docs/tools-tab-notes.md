@@ -5,12 +5,20 @@ Code is authoritative. This is the current handoff for the calibrated/inspected 
 ## Production and development
 
 - Production code includes Forklifts (PR #197, merge `cd3c660`, 2026-12-02). Forklift migrations/data/photo imports are already live; earlier notes calling them dev-only were stale. Later real tool imports are documented in the vault and the separate forklift worktree. Do not reload old import manifests over newer user edits.
-- Current work: branch `tool-reminders-30-7`, worktree `/private/tmp/cores-tool-reminders-30-7`, based on `cd3c660`. Original checkout `~/developer/cores/timesheets` contains unrelated uncommitted bot work; leave it alone.
-- Review: http://127.0.0.1:5216/cores-timesheet/#/tools. Require the green DEV banner. Restart with `npm run dev -- --host 127.0.0.1 --port 5216 --strictPort`; ignored environment/dependency links reuse `~/developer/cores/timesheets-tools`.
-- No changes from this branch have been pushed or promoted to production. Merging main publishes GitHub Pages. Jim's dev review and explicit production OK are required.
+- Current work: branch `rigging-identifiers`, worktree `/private/tmp/cores-rigging-identifiers`, based on released merge `4bb14950`. Original checkout `~/developer/cores/timesheets` contains unrelated uncommitted bot work; leave it alone.
+- Review: http://127.0.0.1:5217/cores-timesheet/#/tools. Require the green DEV banner. Restart with `npm run dev -- --host 127.0.0.1 --port 5217 --strictPort`; ignored environment/dependency links reuse `~/developer/cores/timesheets-tools`.
+- **LIVE 2026-12-03:** [PR #198](https://github.com/cores-worldwide/cores-timesheet/pull/198) merged as `4bb14950c86b97c13a786d6785cd50e7c21a8c9f`; [GitHub Pages build/deploy](https://github.com/cores-worldwide/cores-timesheet/actions/runs/47125522151) succeeded. All three production migrations are verified and reminder function **v4 is ACTIVE**, preserving verify_jwt=false and Vault-secret authentication. Jim approved resuming after the initial staging failure. The corrected function staging contains real, hash-matched source files; do not deploy a symlink outside the staging root. Post-release notes are local only, not another deployment.
 - Category photo labels from the earlier `category-photo-labels` work (code commit `3922d16`) are now included here at Jim's request: Overall view / Identification plate for rigging and forklifts. Keep the older branch for its separate historical/data-import notes; no additional label release is needed from it.
 
-## Built on dev (2026-12-03)
+## Rigging identifiers — dev only (2026-12-03)
+
+- Jim requested and approved dev-first work for two independent fields: **Cores #** (`cores_number`) and **Inspection Tag #** (`inspection_tag_number`). Both are on Add/Edit for chain blocks, cranes and other rigging, and are separate from Serial Number.
+- Rigging list columns show both identifiers; All tools also includes them when rigging exists. Measuring/Forklift views do not show the fields/columns. Search matches either identifier.
+- `20261203150000_tools_rigging_identifiers.sql` applied **only to cores-timesheets-dev**: two nullable text columns and targeted column edit grants. No values guessed/backfilled, no existing serials changed, no project-level setting or RLS policy changed. The existing serial uniqueness rule is retained; no extra uniqueness rule was requested for the new fields.
+- Validation: existing 16 Tools/draft tests and Vite build pass (existing bundle-size warning). Real dev UI checked all rigging types, Add → save → Edit → save/reload, independent serial preservation, both list columns/searches, category isolation and paired inputs at 390 px. One synthetic tool and two history entries/audit rows removed; photos untouched, original 20 tools/history/photos verified unchanged. Private receipt/screenshot in ignored `supabase/.temp/`.
+- **Next:** Jim reviews dev, then approves a production plan. No code pushed, PR opened or production schema/function/app changed for these identifiers. Production #198 remains live. No reminder-function change is required for this Add/Edit/list-only change.
+
+## Released features (2026-12-03)
 
 - Reminder emails exactly **30 and 7 days before expiry**, once at each date; no other-day/overdue catch-up. Repair, out-for-calibration/inspection, retired, deleted and undated tools are excluded. The daily check remains. Recipients are unchanged (Jim only); no email was sent during this work. A labelled simulated-date draft is in Jim's mailbox, respecting his standing no-send rule.
 - **Metric / Imperial** saved per tool in both Add and Edit, across all groups. It changes input examples; it does not convert existing readings or guess/backfill a unit system. Existing free-text units are preserved.
@@ -24,15 +32,17 @@ Code is authoritative. This is the current handoff for the calibrated/inspected 
 
 ## Database and function deployment
 
-Applied only to `cores-timesheets-dev` (`giwexoouqxioxkjhoxoe`):
+Applied to dev (`giwexoouqxioxkjhoxoe`) and, after Jim's release-plan approval, production (`wgjuflwbkmgirhqoqfgp`):
 
 - `20261203090000_tools_seven_day_reminder.sql`: add `reminded_7_for_expires`; preserve `reminded_for_expires` for 30-day/legacy monthly delivery history.
 - `20261203130000_tools_unit_system.sql`: nullable Metric/Imperial classification and column edit grant; existing rows untouched.
 - `20261203133000_tools_unique_serial.sql`: unique index. It deliberately fails if unresolved duplicates exist.
 
-`tool-reminders` was deployed only to dev. Dev has no cron schema or migration ledger; no scheduled job or email credentials were added. No RLS policy or project-level setting changed. Production still uses the prior one-month reminder function. When approved, apply these additive migrations in order, deploy the production reminder function, then merge the app change and check live read-only. Compare older migration history by name/actual constraints; do not bulk-push mismatched history.
+`tool-reminders` is updated on dev and production; production v4 was verified ACTIVE before the app merge. Dev has no cron schema or migration ledger; no scheduled job or email credentials were added. No RLS policy or project-level setting changed. All three production migrations are recorded by their source versions: verify rather than rerun them. For an approved rollback, revert the PR merge and restore the downloaded v3 source, retaining verify_jwt=false, existing secrets, additive columns and unique index. Private release receipt, corrected staging and rollback source: `supabase/.temp/release/`.
 
 ## Verified
+
+- Final live check was read-only, with record-changing requests blocked: published version matched `4bb14950`, status order/labels, Add/Edit Units and editable dropdowns, field order, extra-photo control, equipment photo labels, four-digit date bound and both reminder-preview dates passed. Zero records saved and zero emails sent.
 
 - 14 Tools unit/PDF tests; 2 serial/draft-retry tests; actual reminder handler test with 5 intercepted-network steps; Deno type check; Vite build (existing large-bundle warning).
 - Eight simulated-date checks against the deployed dev function, using existing tools: repair excluded and delivery records unchanged. No real send-and-receive test.
@@ -43,11 +53,11 @@ Applied only to `cores-timesheets-dev` (`giwexoouqxioxkjhoxoe`):
 
 ## Live failed-save incident and release dependency
 
-A read-only audit found one serial on four live Standards records. The earliest record has closed/open photo records; three later copies have none. This confirms partial-save retries can leave extra records. The exact browser transport failure behind `Failed to fetch` was not established. The dev retry fix was tested against lost-response failures; it does not promise the network cannot fail.
+A read-only incident audit found one serial on four live Standards records; the earliest had two photos and three copies had none. The release preflight later found no remaining non-deleted duplicates, and the production unique index was applied successfully. No tool records were removed by this release. The exact browser transport failure behind `Failed to fetch` was not established. The dev retry fix was tested against lost-response failures; it does not promise the network cannot fail.
 
 - All live records/photos were preserved. Private IDs, serial and comparison: ignored `supabase/.temp/tool-serial-audit.json`.
-- Before production uniqueness can be applied, re-audit and resolve those duplicates with Jim's approval, preserving the earliest record/photos and history. Prefer reversible soft-deletion of verified empty copies, never deletion of evidence. The missing calibration-tag photo still needs attaching to the retained real record.
-- Pending review/release includes the form, status, extra-photo, uniqueness and retry changes above plus the earlier reminder change. Do not refresh dev from production or copy production-only records into dev.
+- Production uniqueness is now enforced. The incident audit found the calibration-tag photo missing; recheck the current record before any later repair/import. Keep all evidence/history intact.
+- All reviewed form, status, extra-photo, uniqueness, retry, label and reminder changes are released. Do not refresh dev from production or copy production-only records into dev without Jim's request.
 
 ## Usage measurement
 

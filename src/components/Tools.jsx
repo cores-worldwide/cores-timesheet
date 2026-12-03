@@ -26,8 +26,8 @@ const btn = (bg, fg = '#fff', border = bg) => ({ ...C.btn, background: bg, color
 const B = { primary: btn('#0066cc'), plain: btn('#fff', '#0066cc', '#0066cc'), purple: btn('#5b3a9e'), grey: btn('#fff', '#444', '#777'), red: btn('#a8281c') }
 
 const RETIRE_WHY = ['Worn out', 'Broken — not worth repairing', 'Failed calibration or inspection', 'Lost', 'Replaced', 'Sold or given away', 'Other']
-const EMPTY_FORM = { tool_type: 'measuring', kind: '', readout: '', unit_system: '', name: '', make: '', model: '', range_text: '', resolution: '', drive_size: '', accuracy: '', capacity: '', lift: '', sticker_id: '', done_by: '', last_done: '', expires: '', notes: '' }
-const DRAFT_KEYS = ['tool_type', 'kind', 'readout', 'unit_system', 'name', 'make', 'model', ...SPEC_COLUMNS, 'sticker_id', 'done_by', 'last_done', 'expires', 'notes']
+const EMPTY_FORM = { tool_type: 'measuring', kind: '', readout: '', unit_system: '', name: '', make: '', model: '', range_text: '', resolution: '', drive_size: '', accuracy: '', capacity: '', lift: '', sticker_id: '', cores_number: '', inspection_tag_number: '', done_by: '', last_done: '', expires: '', notes: '' }
+const DRAFT_KEYS = ['tool_type', 'kind', 'readout', 'unit_system', 'name', 'make', 'model', ...SPEC_COLUMNS, 'sticker_id', 'cores_number', 'inspection_tag_number', 'done_by', 'last_done', 'expires', 'notes']
 const clean = (v) => (typeof v === 'string' ? (v.trim() || null) : v || null)
 
 function Dialog({ title, children, onClose, width = 560 }) {
@@ -107,6 +107,12 @@ function ToolFields({ value, set, tools, adding = false, expiryNote }) {
   return (
     <div style={{ display: 'grid', gap: '0.8rem' }}>
       <Input label={ty.tagLabel} value={value.sticker_id} onChange={set('sticker_id')} />
+      {ty.cat === 'rigging' && (
+        <div style={C.grid2}>
+          <Input label="Cores #" value={value.cores_number} onChange={set('cores_number')} />
+          <Input label="Inspection Tag #" value={value.inspection_tag_number} onChange={set('inspection_tag_number')} />
+        </div>
+      )}
       <div style={C.grid2}>
         <Field label="Type"><TypeSelect value={value.tool_type} onChange={set('tool_type')} cat={adding ? ty.cat : undefined} /></Field>
         <Field label="Units">
@@ -272,7 +278,8 @@ export default function Tools() {
     if (filter === 'repair') return k === 'repair'
     if (['overdue', 'soon', 'ok'].includes(filter)) return filter === 'overdue' ? (k === 'overdue' || k === 'nodate') : k === filter
     return true
-  }).filter((r) => !q || [r.t.name, r.t.make, r.t.model, specSummary(r.t), r.t.sticker_id, r.t.done_by, r.ty.label].some((v) => (v || '').toLowerCase().includes(q)))
+  }).filter((r) => !q || [r.t.name, r.t.make, r.t.model, specSummary(r.t), r.t.sticker_id, r.t.cores_number, r.t.inspection_tag_number, r.t.done_by, r.ty.label].some((v) => (v || '').toLowerCase().includes(q)))
+  const showRiggingIds = cat === 'rigging' || (cat === 'all' && rows.some((r) => r.ty.cat === 'rigging'))
   const pills = [['all', 'All in use'], ['attention', 'Needs attention'], ['cal', 'Out for calibration/repair'], ['repair', "Req's Repair"], ['retired', 'Retired']]
   const clearFilters = () => { setFilter('all'); setSearch(''); setTypeFilter('all'); setCat('all') }
 
@@ -348,7 +355,7 @@ export default function Tools() {
               <option key={x.key} value={x.key}>{x.plural} ({inUse.filter((r) => r.ty.key === x.key).length})</option>
             ))}
           </select>
-          <input style={{ ...C.inp, maxWidth: 340 }} type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tool, make, model, range, serial number…" aria-label="Search tools" />
+          <input style={{ ...C.inp, maxWidth: 340 }} type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tools and identification numbers…" aria-label="Search tools" />
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
             {pills.map(([k, label]) => (
               <button key={k} type="button" onClick={() => setFilter(k)} style={{ padding: '0.4rem 0.85rem', borderRadius: 999, border: `1px solid ${filter === k ? '#0066cc' : '#c5c9d1'}`, background: filter === k ? '#0066cc' : '#fff', color: filter === k ? '#fff' : '#333', fontSize: '0.88rem', minHeight: 38, cursor: 'pointer', fontFamily: 'inherit' }}>{label}</button>
@@ -360,7 +367,7 @@ export default function Tools() {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.92rem', minWidth: 1000 }}>
             <thead>
               <tr style={{ background: '#f7f8fa', textAlign: 'left', color: '#555' }}>
-                {['Tool', 'Make', 'Model', 'Size / range', 'Serial Number', 'Calibrated / inspected by', 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
+                {['Tool', 'Make', 'Model', 'Size / range', 'Serial Number', ...(showRiggingIds ? ['Cores #', 'Inspection Tag #'] : []), 'Calibrated / inspected by', 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
               </tr>
             </thead>
             <tbody>
@@ -383,6 +390,10 @@ export default function Tools() {
                     <td style={C.td}>{t.model || '—'}</td>
                     <td style={C.td}>{specSummary(t) || '—'}</td>
                     <td style={{ ...C.td, color: '#555' }}>{t.sticker_id || '—'}</td>
+                    {showRiggingIds && <>
+                      <td style={C.td}>{ty.cat === 'rigging' ? (t.cores_number || '—') : '—'}</td>
+                      <td style={C.td}>{ty.cat === 'rigging' ? (t.inspection_tag_number || '—') : '—'}</td>
+                    </>}
                     <td style={C.td}>{t.done_by || '—'}</td>
                     <td style={C.td}>{fmtDate(t.last_done)}</td>
                     <td style={C.td}>{s.key === 'retired' ? '— (retired)' : fmtDate(t.expires) + (s.key === 'repair' ? ' (sent for repair)' : '')}</td>
