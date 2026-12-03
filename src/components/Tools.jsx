@@ -430,11 +430,18 @@ export default function Tools() {
               {PHOTO_SLOTS.map(([slot]) => {
                 const f = formPhotos[slot]
                 const label = slotLabel(slot, form)
+                const uploaded = f && addDraft.current?.photos.get(f)?.get(slot)?.done
                 return (
                   <div key={slot}>
                     <span style={C.lbl}>{slot === 'cert' ? 'Certification (PDF, Word, Excel or photo)' : 'Photo: ' + label.toLowerCase()}</span>
                     {f && <div style={{ fontSize: '0.82rem', color: '#1e6b34', marginBottom: '0.2rem' }}>✓ {f.name}</div>}
-                    <PhotoPick accept={slot === 'cert' ? CERT_ACCEPT : 'image/*'} label={f ? 'Change' : slot === 'cert' ? 'Add certification' : 'Add photo'} onFile={(file) => setFormPhotos((p) => ({ ...p, [slot]: file }))} />
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.65rem' }}>
+                      <PhotoPick busy={busy} accept={slot === 'cert' ? CERT_ACCEPT : 'image/*'} label={f ? 'Change' : slot === 'cert' ? 'Add certification' : 'Add photo'} onFile={(file) => setFormPhotos((p) => ({ ...p, [slot]: file }))} />
+                      {f && !uploaded && <button type="button" aria-label={'Remove pending ' + label.toLowerCase()} style={C.link} disabled={busy} onClick={() => {
+                        setFormPhotos(({ [slot]: removed, ...remaining }) => remaining)
+                        setError('')
+                      }}>Remove</button>}
+                    </div>
                   </div>
                 )
               })}
