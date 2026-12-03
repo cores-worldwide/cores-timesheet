@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { CATS, buildName, namingFields, statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf } from '../src/utils/tools.js'
+import { CATS, buildName, namingFields, statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf, toolSpecs, toolChoices } from '../src/utils/tools.js'
 import { buildToolsReport } from '../src/utils/toolsPdf.js'
 import { reminderSchedule, reminderDue, reminderField } from '../supabase/functions/tool-reminders/rules.js'
 
@@ -83,6 +83,24 @@ test('labels and words per kind', () => {
 test('dates', () => {
   assert.equal(addYears('2026-09-24', 1), '2027-09-24')
   assert.equal(addMonths('2027-09-24', -1), '2027-08-24')
+})
+
+test('unit selection gives matching examples without converting stored readings', () => {
+  const original = mic({ unit_system: 'metric' })
+  assert.equal(toolSpecs(original).find(([key]) => key === 'range_text')[2], 'e.g. 0–25 mm')
+  assert.equal(toolSpecs(original).find(([key]) => key === 'resolution')[2], 'e.g. 0.001 mm')
+  assert.equal(original.range_text, '6–7 in')
+  assert.equal(toolSpecs({ tool_type: 'torque', unit_system: 'metric' })[0][2], 'e.g. 20–200 N·m')
+  assert.equal(toolSpecs({ tool_type: 'forklift', unit_system: 'imperial' })[0][2], 'e.g. 5,000 lb')
+  assert.equal(toolSpecs({ tool_type: 'forklift', unit_system: 'metric' })[1][2], 'e.g. 3 m')
+  assert.deepEqual(toolSpecs(mic()), typeOf(mic()).specs)
+})
+
+test('editable dropdown choices reuse existing values and include new saved entries', () => {
+  const tools = [{ make: ' Starrett ', done_by: 'Example lab' }, { make: 'starrett' }, { make: 'Asimeto' }, { make: null }]
+  assert.deepEqual(toolChoices(tools, 'make'), ['Asimeto', 'Starrett'])
+  assert.deepEqual(toolChoices([...tools, { make: 'New make' }], 'make'), ['Asimeto', 'New make', 'Starrett'])
+  assert.deepEqual(toolChoices(tools, 'done_by'), ['Example lab'])
 })
 
 test('sort puts overdue and repair first', () => {

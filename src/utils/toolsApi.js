@@ -36,20 +36,37 @@ export async function loadTools() {
 
 export async function createTool(fields, historyLine) {
   const name = getAdminName()
-  const { data, error } = await db().from('tools').insert({ ...fields, created_by_name: name, updated_by_name: name }).select('*').single()
-  if (error) throw new Error(error.message)
-  if (historyLine) await addHistory(data.id, historyLine)
+  let { data, error } = await db().from('tools').insert({ ...fields, created_by_name: name, updated_by_name: name }).select('*').single()
+  if (error && fields.id && error.code === '23505') {
+    // The prior response may have been lost after the insert committed.
+    const existing = await db().from('tools').select('*').eq('id', fields.id).maybeSingle()
+    if (existing.data) {
+      const { id, ...editable } = fields
+      await updateTool(id, editable)
+      data = existing.data; error = null
+    }
+  }
+  if (error) throw toolWriteError(error, fields)
+  if (historyLine) await addHistory(data.id, { ...historyLine, id: fields.id || undefined })
   return data
 }
 
 export async function updateTool(id, fields, historyLine) {
   const { error } = await db().from('tools').update({ ...fields, updated_by_name: getAdminName() }).eq('id', id)
-  if (error) throw new Error(error.message)
+  if (error) throw toolWriteError(error, fields)
   if (historyLine) await addHistory(id, historyLine)
 }
 
-export async function addHistory(toolId, { date, what, done_by = null }) {
-  const { error } = await db().from('tool_history').insert({ tool_id: toolId, event_date: date, what, done_by, entered_by_name: getAdminName() })
+function toolWriteError(error, fields) {
+  if (error.code === '23505' && String(error.message).includes('tools_serial_number_unique')) {
+    return new Error(`Serial number "${String(fields.sticker_id || '').trim()}" is already in use. Open the existing tool instead.`)
+  }
+  return new Error(error.message)
+}
+
+export async function addHistory(toolId, { date, what, done_by = null, id }) {
+  const { error } = await db().from('tool_history').insert({ ...(id ? { id } : {}), tool_id: toolId, event_date: date, what, done_by, entered_by_name: getAdminName() })
+  if (id && error?.code === '23505') return // same known event already committed
   if (error) throw new Error(error.message)
 }
 
@@ -72,19 +89,19 @@ const extOf = (f) => (/\.([a-z0-9]{2,5})$/i.exec(f.name || '')?.[1] || 'jpg').to
 
 // Adds a photo to a slot. For closed/open/sticker/cert the slot's current
 // photo is marked replaced (kept, not deleted); 'extra' photos just add up.
-export async function addPhoto(tool, slot, file, label) {
-  const key = crypto.randomUUID()
+export async function addPhoto(tool, slot, file, label, attempt = {}) {
+  const key = attempt.id || crypto.randomUUID()
   const base = `${tool.id}/${key}`
   const origPath = `${base}-original.${extOf(file)}`
   const type = fileType(file.name, file.type)
   const up = await supabase.storage.from(BUCKET).upload(origPath, file, { contentType: type, upsert: false })
-  if (up.error) throw new Error(up.error.message)
+  if (up.error && !(attempt.id && String(up.error.statusCode) === '409')) throw new Error(up.error.message)
   let displayPath = null
   const small = type.startsWith('image/') ? await displayCopy(file) : null
   if (small) {
     displayPath = `${base}-display.jpg`
     const up2 = await supabase.storage.from(BUCKET).upload(displayPath, small, { contentType: 'image/jpeg', upsert: false })
-    if (up2.error) displayPath = null
+    if (up2.error && !(attempt.id && String(up2.error.statusCode) === '409')) displayPath = null
   }
   const name = getAdminName()
   if (slot !== 'extra') {
@@ -95,13 +112,14 @@ export async function addPhoto(tool, slot, file, label) {
     }
   }
   const { error } = await db().from('tool_photos').insert({
+    ...(attempt.id ? { id: attempt.id } : {}),
     tool_id: tool.id, slot, storage_path: origPath, display_path: displayPath,
     file_name: file.name || null, content_type: type, size_bytes: file.size ?? null, added_by_name: name,
   })
-  if (error) throw new Error(error.message)
+  if (error && !(attempt.id && error.code === '23505')) throw new Error(error.message)
   const had = slot !== 'extra' && (tool.photos || []).some((p) => p.slot === slot)
   const noun = type.startsWith('image/') ? 'photo' : 'file'
-  await addHistory(tool.id, { date: todayIso(), what: (had ? 'Replaced ' : 'Added ') + noun + ': ' + label.toLowerCase() + (noun === 'file' && file.name ? ' (' + file.name + ')' : '') })
+  await addHistory(tool.id, { id: attempt.id, date: todayIso(), what: (had ? 'Replaced ' : 'Added ') + noun + ': ' + label.toLowerCase() + (noun === 'file' && file.name ? ' (' + file.name + ')' : '') })
 }
 
 // Full-size original, for "Open original" in the photo viewer.

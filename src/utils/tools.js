@@ -55,6 +55,34 @@ export const SPEC_COLUMNS = ['range_text', 'resolution', 'drive_size', 'accuracy
 export function typeOf(t) { return TYPES[t?.tool_type] || TYPES.measuring }
 
 export const READOUTS = [['analog', 'Analog'], ['digital', 'Digital']]
+export const UNIT_SYSTEMS = [['metric', 'Metric'], ['imperial', 'Imperial']]
+
+export function toolChoices(tools, field) {
+  const choices = new Map()
+  for (const tool of tools) {
+    const value = String(tool[field] || '').trim()
+    if (value && !choices.has(value.toLowerCase())) choices.set(value.toLowerCase(), value)
+  }
+  return [...choices.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }))
+}
+
+export function duplicateToolSerial(tools, serial, excludeId) {
+  const value = String(serial || '').trim().toLowerCase()
+  if (!value) return null
+  return tools.find((tool) => !tool.deleted_at && tool.id !== excludeId && String(tool.sticker_id || '').trim().toLowerCase() === value) || null
+}
+
+// Examples guide entry; existing readings remain exactly as entered.
+export function toolSpecs(t) {
+  const metric = t.unit_system === 'metric'
+  if (!UNIT_SYSTEMS.some(([key]) => key === t.unit_system)) return typeOf(t).specs
+  const examples = typeOf(t).cat === 'measure'
+    ? t.tool_type === 'torque'
+      ? { range_text: metric ? 'e.g. 20–200 N·m' : 'e.g. 60–600 ft-lb' }
+      : { range_text: metric ? 'e.g. 0–25 mm' : 'e.g. 0–1 in', resolution: metric ? 'e.g. 0.001 mm' : 'e.g. 0.00005 in' }
+    : { capacity: metric ? 'e.g. 2,000 kg' : 'e.g. 5,000 lb', lift: metric ? 'e.g. 3 m' : 'e.g. 10 ft' }
+  return typeOf(t).specs.map(([key, label, example]) => [key, label, examples[key] || example])
+}
 
 // Jim, 2026-12-02: micrometers, torque wrenches and chain blocks are named
 // from Type + Kind (+ digital/analog), not typed. Crane and "Other" types keep
@@ -118,10 +146,10 @@ export const SOON_DAYS = 31
 export const STATUS = {
   overdue: { key: 'overdue', order: 0, text: 'Quarantined', bg: '#fde8e6', fg: '#a8281c' },
   nodate: { key: 'nodate', order: 1, text: 'No expiry date', bg: '#fde8e6', fg: '#a8281c' },
-  repair: { key: 'repair', order: 2, text: 'In repair', bg: '#efe9fa', fg: '#5b3a9e' },
+  repair: { key: 'repair', order: 2, text: "Req's Repair", bg: '#efe9fa', fg: '#5b3a9e' },
   soon: { key: 'soon', order: 3, text: 'Due soon', bg: '#fdf1d8', fg: '#7a4f00' },
   cal: { key: 'cal', order: 4, text: 'Out', bg: '#e4eefa', fg: '#1d5a9e' },
-  ok: { key: 'ok', order: 5, text: 'In date', bg: '#e6f4ea', fg: '#1e6b34' },
+  ok: { key: 'ok', order: 5, text: 'In service', bg: '#e6f4ea', fg: '#1e6b34' },
   retired: { key: 'retired', order: 6, text: 'Retired', bg: '#f0f0f0', fg: '#555' },
 }
 

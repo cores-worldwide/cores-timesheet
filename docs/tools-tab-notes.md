@@ -1,75 +1,61 @@
 # Tools tab notes
 
-Office tab for calibrated and inspected tools (top bar, next to Admin). Built 2026-12-01/02 with Jim. This file is the handoff for any agent continuing the work. Code is the authority; this explains state and decisions.
+Code is authoritative. This is the current handoff for the calibrated/inspected Tools tab.
 
-## Reminder change — dev only (2026-12-03)
+## Production and development
 
-- Jim requested email **exactly 30 and 7 days before expiry**, once at each milestone, with none for units in repair. He approved dev testing. The daily check remains; no catch-up/overdue emails. Out-for-calibration/inspection, retired, deleted and undated units are also excluded. Recipients are unchanged.
-- Branch `tool-reminders-30-7`, worktree `/private/tmp/cores-tool-reminders-30-7`, based on production merge `cd3c660`. Separate pending category-photo-label work was not included. Local dev: http://127.0.0.1:5216/cores-timesheet/#/tools (green DEV banner required).
-- Migration `20261203090000_tools_seven_day_reminder.sql` applied **only to cores-timesheets-dev** (`giwexoouqxioxkjhoxoe`). It adds `reminded_7_for_expires`; `reminded_for_expires` retains the 30-day/legacy monthly delivery record. No RLS or project setting changed. This dev database has no migration ledger or cron schema; no scheduled job was added.
-- `tool-reminders` deployed **only to dev**. Its `rules.js` is shared with the Tools screen to keep dates/exclusions consistent. Details show both reminder dates and sent states. Forklift email wording uses inspection.
-- Validation: 12 Tools tests, the actual edge handler test (5 steps with all delivery/database requests intercepted), Deno type check and Vite build pass (existing bundle-size warning). `node scripts/test-tool-reminders-dev.mjs` passed 8 simulated-date checks against the deployed dev function and the existing 20 tools; repair excluded and database/delivery records unchanged. No synthetic database rows were created and no email was sent. Browser control timed out before the dev page opened, so visual UI review remains for Jim.
-- A test email preview was saved as a draft addressed only to Jim, following his standing rule that he clicks Send. This is a content preview, **not a real send-and-receive test**. The simulated date is labelled in the draft. Private generated preview: ignored `supabase/.temp/reminder-email-preview.txt`.
-- **Next:** Jim reviews dev and the draft. No code pushed, PR opened, production migration, function deployment or Pages release. Pushing/merging main publishes GitHub Pages and requires Jim's explicit OK. After approval: apply the additive production migration, deploy the production function, merge the app change, then a read-only live check. Retain both reminder columns on rollback; restore the previous function/app if needed.
+- Production code includes Forklifts (PR #197, merge `cd3c660`, 2026-12-02). Forklift migrations/data/photo imports are already live; earlier notes calling them dev-only were stale. Later real tool imports are documented in the vault and the separate forklift worktree. Do not reload old import manifests over newer user edits.
+- Current work: branch `tool-reminders-30-7`, worktree `/private/tmp/cores-tool-reminders-30-7`, based on `cd3c660`. Original checkout `~/developer/cores/timesheets` contains unrelated uncommitted bot work; leave it alone.
+- Review: http://127.0.0.1:5216/cores-timesheet/#/tools. Require the green DEV banner. Restart with `npm run dev -- --host 127.0.0.1 --port 5216 --strictPort`; ignored environment/dependency links reuse `~/developer/cores/timesheets-tools`.
+- No changes from this branch have been pushed or promoted to production. Merging main publishes GitHub Pages. Jim's dev review and explicit production OK are required.
+- Separate pending change: `category-photo-labels`, code commit `3922d16`, worktree `/private/tmp/cores-timesheets-forklift`: Overall view / Identification plate for rigging and forklifts. That change is not included in this branch.
 
-## Where things are (as of 2026-12-02, end of day)
+## Built on dev (2026-12-03)
 
-All of it is **live on production**: PR #192 (the tab), #193 (Serial Number heading), #194 and #195 (Quarantined; Make / Model / Serial Number; Type + Kind + Digital/analog; Bore gauge and "Finger fucker" types; + Add certification for PDF/Word/Excel/photo; Needs action box removed from the list; Type dropdown on Add; no example text in Calibrated/Inspected by). Production has migrations up to `20261202140000_tools_bore_finger_types`, and `tool-reminders` was redeployed after #195.
+- Reminder emails exactly **30 and 7 days before expiry**, once at each date; no other-day/overdue catch-up. Repair, out-for-calibration/inspection, retired, deleted and undated tools are excluded. The daily check remains. Recipients are unchanged (Jim only); no email was sent during this work. A labelled simulated-date draft is in Jim's mailbox, respecting his standing no-send rule.
+- **Metric / Imperial** saved per tool in both Add and Edit, across all groups. It changes input examples; it does not convert existing readings or guess/backfill a unit system. Existing free-text units are preserved.
+- Shared Add/Edit fields: Serial Number first; Type/Units; Make/Model; Kind/Digital-analog when applicable; Range/Reads to; Last calibrated/Expires; Calibrated by after the dates. Date fields use a four-digit year limit so native Chrome entry advances from year to month and then day.
+- **Make** and **Calibrated/Inspected by** are editable dropdowns populated from saved tool values in the current database. Type a new value and save the tool to reuse it later. Dev and production options may differ; these are not a separate lookup catalogue.
+- **+ Add another photo** in Add Tool accepts multiple extras, lets users remove draft extras, and saves originals through the existing evidence-preserving photo flow.
+- Summary cards: In service first, Quarantined, Due within a month, Out for calibration/repair, Req's Repair. Filters and status badges use the new wording. Stored lifecycle codes and attention-first tool sorting are unchanged.
+- Serial uniqueness: database index on `lower(btrim(sticker_id))`, excluding blank and soft-deleted mistaken entries. Applies across all types, including retired/repair tools. Add/Edit show a useful duplicate error; the database also protects concurrent writes.
+- Failed-save recovery: a stable draft UUID prevents another tool insert when Save is retried. Each selected file has stable upload/photo/history IDs; completed files are skipped. A lost response after a committed upload/metadata insert can be resumed without duplicate photos/history. File selections survive an upload failure while the popup stays open.
 
-- The 23 live tools were renamed by the Kind migration: 9 "Outside micrometer, digital", 6 "Outside micrometer, analog", 3 "Depth micrometer, analog", 3 "Inside micrometer, analog" (they were "Inside micrometer set"), 1 "Click torque wrench" and 1 "Manual chain block".
-- The status report PDF still has its Needs action section. Jim hasn't said to remove it.
-- Merging #195 didn't start the Pages deploy on its own. It was started by hand (`gh workflow run "Deploy to GitHub Pages" --ref main`). If a merge doesn't publish, check `version.json` against the merge commit.
-- Development happened in the worktree `~/developer/cores/timesheets-tools`. The main checkout `~/developer/cores/timesheets` is on an older branch and holds uncommitted bot edits that aren't ours. Don't touch them.
-- Releases follow Jim's rule: dev first, then his OK, then production migration, merge, and functions, then one read-only live check.
+## Database and function deployment
 
-## Forklifts — release prepared, still dev only (2026-12-02)
+Applied only to `cores-timesheets-dev` (`giwexoouqxioxkjhoxoe`):
 
-- Jim requested production release and comparison of new dev data. Preflight found **2 new forklifts, 9 photo records (18 originals/display objects), and 6 history entries** to add. No extra history or photos on matching existing tools. Production's 5 tools absent from dev and 3 newer make corrections must be preserved; no existing production record will be overwritten. Current dev serials, expiry dates and edited capacity will be used, rather than the older import manifests. The Toyota's entered expiry is past, so it will remain Quarantined.
-- Prepared private release files in ignored `supabase/.temp/forklift-release/`: comparison/snapshots, hash-verified storage downloads, two-migration transaction with ledger entries, guarded uploader, atomic data import, rollback, and PR description. Upload guard stops if either database's Tools data changes after comparison. Nothing has been pushed or applied to production. Await the final approval of the concrete deploy plan required by the deploy skill.
-- Production's prior tools migrations are recorded under server-generated versions with matching names; verify by name and constraint definitions. Apply only the two forklift migrations, not a bulk `db push`. Rollback: revert the app merge and hide the two imported tools (private `rollback-data.sql`); retain evidence/photos and the compatible widened checks. No function or project-level setting change is needed.
+- `20261203090000_tools_seven_day_reminder.sql`: add `reminded_7_for_expires`; preserve `reminded_for_expires` for 30-day/legacy monthly delivery history.
+- `20261203130000_tools_unit_system.sql`: nullable Metric/Imperial classification and column edit grant; existing rows untouched.
+- `20261203133000_tools_unique_serial.sql`: unique index. It deliberately fails if unresolved duplicates exist.
 
-- Branch `add-forklift-tool`, from `origin/main` at `cb54a17`; worktree `/private/tmp/cores-timesheets-forklift`. The original checkout and its uncommitted bot edits were left untouched.
-- Adds a separate **Forklifts** section beside **Measuring** and **Rigging** (Jim's follow-up), still inspected, with **Kind: Electric / Propane / Diesel**, **Capacity** and **Lift height**. Names are built automatically, e.g. "Propane forklift". Add defaults, group switching, type filters and sorting use the three groups. `scripts/load-tools.mjs` now gets categories from the shared type definitions.
-- `20261202150000_tools_forklift_type.sql` widens `tools_tool_type_check`, keeping all existing types. `20261202160000_tools_forklift_group.sql` widens `tools_category_check` and moves existing forklifts into their own group. Both applied in transactions to **dev only** (`cores-timesheets-dev`); production still has neither change. Dev uses direct SQL and has no `supabase_migrations.schema_migrations` ledger.
-- Verified: `npm run test:tools` (10 passing checks, including all three forklift names, inspection/spec metadata and sorting across three groups); `npm run build` (passes, existing large-bundle warning); loader syntax check; real local UI save/reload of a synthetic Propane forklift, retained specs/inspection dates and history. The synthetic tool, its history and audit rows were physically removed from dev; SQL counts were zero and a fresh UI reload confirmed removal. Later UI checks with the green DEV banner confirmed Yale/Toyota in Forklifts, neither in Rigging, correct Add defaults and group switching at desktop and 390 px phone width, with no dialog content overflow. Real photo imports below remain for Jim's review.
-- Review: [local Tools tab](http://127.0.0.1:5215/cores-timesheet/#/tools). Restart from this worktree with `npm run dev -- --host 127.0.0.1 --port 5215 --strictPort`; require the green DEV banner. Local dev environment and dependencies are reused from `~/developer/cores/timesheets-tools` through ignored links. If the temporary worktree is removed, recreate it from `add-forklift-tool` and restore those local links.
-- **Stop here until Jim approves production.** No push, PR, merge, production migration or deployment performed. After approval: push branch/prepare PR, apply the two migrations above in timestamp order to production, then merge (publishes GitHub Pages) and do one read-only live check. Real forklift data/photo loading to production also requires Jim's approval. No edge-function change is needed.
-- **Yale photo follow-up (dev only):** Jim supplied `Downloads/IMG_6793.JPG` through `IMG_6796.JPG`. A real Yale forklift preview, distinct from the removed synthetic test, is saved on dev with all four photos. [Open its dev record](http://127.0.0.1:5215/cores-timesheet/#/tools?tool=16f8c623-349f-49df-95c8-3484e0267f73). All four uploaded originals were downloaded again and their SHA-256 hashes matched the supplied files; all four display images loaded in the local app. Serial and inspection dates were initially left blank because the plate/sticker needed confirmation; serial and expiry have since been entered directly on dev and were preserved. The original private manifest still holds blank fields: do not overwrite subsequent dev edits from it. Private manifest, dev-only loader and untouched source copies are in the ignored worktree folder `supabase/.temp/yale-forklift-2026-12-02/`; keep them out of commits. No Yale data or photos have been loaded to production.
-- **Toyota photo follow-up (dev only):** Jim supplied `Downloads/IMG_6797.JPG` through `IMG_6801.JPG`. [Open its dev record](http://127.0.0.1:5215/cores-timesheet/#/tools?tool=ef08a620-7d92-4fe1-b003-26d97dcf6ed9). All five originals were uploaded, downloaded and SHA-256 verified; all five display images loaded after a fresh local app reload. Capacity retains both load-centre ratings from the plate. Dates are blank pending the meaning of the tag's October 2026 punch (inspection done or due). Private manifest, dev-only loader and source copies are in ignored `supabase/.temp/next-forklift-2026-12-02/`. Neither data nor photos have been loaded to production.
+`tool-reminders` was deployed only to dev. Dev has no cron schema or migration ledger; no scheduled job or email credentials were added. No RLS policy or project-level setting changed. Production still uses the prior one-month reminder function. When approved, apply these additive migrations in order, deploy the production reminder function, then merge the app change and check live read-only. Compare older migration history by name/actual constraints; do not bulk-push mismatched history.
 
-## How it works
+## Verified
 
-- **Tables (schema "Cores"):** `tools`, `tool_photos`, `tool_history`, plus the private bucket `tool-photos`.
-  - Anon can select and insert. Update is limited to specific columns.
-  - Nothing can be deleted. "Delete (added by mistake)" sets `deleted_at`.
-  - A replaced photo or file sets `replaced_at`; the old one is kept.
-  - Every table has the audit trigger.
-- **Photos are evidence.** The original is stored byte for byte as `<tool>/<uuid>-original.<ext>`. A display copy of at most 1600 px is stored beside it as `-display.jpg`. Never re-encode or strip originals.
-- **Rules** live in `src/utils/tools.js`: types, kinds, `buildName`, `statusOf`, `needsReminder`. It's shared with the PDF (`src/utils/toolsPdf.js`) and the tests (`npm run test:tools`, 10 checks on this branch).
-  - Statuses: in date, due within 31 days, quarantined (expired), no expiry date, out for calibration/inspection, in repair, retired.
-  - Sending a tool for repair sets its expiry to that day and keeps the old date in `prev_expires`.
-- **Types** are defined in code (`TYPES` in `src/utils/tools.js`). The database only has a check constraint listing the allowed `tool_type` keys. Adding a type means a code change plus a migration that widens the check.
-- **Reminder email:**
-  - The following describes the current production behaviour; the 30/7-day change above is dev-only.
-  - The `tool-reminders` edge function runs daily from pg_cron `tool-reminders-daily` at 11:00 UTC. That job exists on production only.
-  - It emails tools that expire within a month, once per expiry date (`reminded_for_expires`).
-  - Recipients come from the `TOOL_REMINDER_TO` secret, which is **Jim only**. Jim said never to email Tracy or Niki until he says so.
-  - The shared secret lives only in Vault (`tool_reminders_secret`) and is checked in the database by `Cores.tool_reminders_secret_ok`.
-  - Dev has no cron and no email key, so on dev the function only previews.
-- **Loading tools from photos:** `scripts/load-tools.mjs <folder>` loads dev by default. Live needs `LOAD_TOOLS_PROD=yes-jim-approved … --prod`.
-  - The folder holds `tools.json`, `originals/` and an optional `display/`. It stays outside the repo because the repo is public.
-  - Folders used so far: `~/developer/cores/tool-photos-2026-12-01` (18 micrometers), `…-2026-12-02` (torque wrench and chain block), `…-2026-12-02b` (3 micrometers).
+- 14 Tools unit/PDF tests; 2 serial/draft-retry tests; actual reminder handler test with 5 intercepted-network steps; Deno type check; Vite build (existing large-bundle warning).
+- Eight simulated-date checks against the deployed dev function, using existing tools: repair excluded and delivery records unchanged. No real send-and-receive test.
+- Real dev browser: Add/Edit unit persistence, new dropdown entries available after save/reload, paired rows on desktop and 390 px phone width, extra-photo removal and two extra uploads, corrected reminder preview. Final Make/Model-before-Kind order and renamed card order checked separately.
+- Real dev failure injection: discard successful photo-metadata and original-upload responses, retry Save three times; exactly one tool insert, two photos and two photo-history entries. Duplicate Add and Edit rejected. A rolled-back database transaction independently checked the unique index, case/spaces and blank serials.
+- Browser keyboard check typed year/month/day into both Add and Edit without manually advancing; forms were not saved.
+- Four synthetic originals downloaded and SHA-256 matched byte-for-byte. Both synthetic tools, 4 photo records, 7 history rows, related audit entries and 4 storage objects removed; all other tools/photos/history verified unchanged. Dev returned to its existing 20 tools. Private receipt/screenshots: ignored `supabase/.temp/`.
 
-## Live data notes (production, 23 tools)
+## Live failed-save incident and release dependency
 
-- 2 quarantined (old green stickers), 2 in repair (the Asimeto 6–7 in; the M&W 3–8 in inside set, which has a red QUARANTINE tag, reason unknown), and 2 with no expiry date (a SIM 6–7 in and S/N 111038016; no sticker seen).
-- To check with Jim: the 7–8 in Asimeto sticker says due 2029; the chain block's make and model (JET L-90) were read from a worn plate; the chain block's serial is its inspection tag Y015668 (Jim's choice).
-- One real reminder was sent to Jim on 2026-12-02. Receipt wasn't confirmed by the agent.
+A read-only audit found one serial on four live Standards records. The earliest record has closed/open photo records; three later copies have none. This confirms partial-save retries can leave extra records. The exact browser transport failure behind `Failed to fetch` was not established. The dev retry fix was tested against lost-response failures; it does not promise the network cannot fail.
 
-## Open items
+- All live records/photos were preserved. Private IDs, serial and comparison: ignored `supabase/.temp/tool-serial-audit.json`.
+- Before production uniqueness can be applied, re-audit and resolve those duplicates with Jim's approval, preserving the earliest record/photos and history. Prefer reversible soft-deletion of verified empty copies, never deletion of evidence. The missing calibration-tag photo still needs attaching to the retained real record.
+- Pending review/release includes the form, status, extra-photo, uniqueness and retry changes above plus the earlier reminder change. Do not refresh dev from production or copy production-only records into dev.
 
-- `tool-photos` isn't in the nightly Google Drive backup.
-- Signing tools out to jobs. Planned as its own table (tool_id, job_id, person, out/in).
-- Serial-number uniqueness isn't enforced. It was offered to Jim; he hasn't decided.
-- Rename "Finger fucker" when Jim gives the proper name. That's one label in `TYPES`.
-- About 8 small test files are left in dev's `tool-photos` storage. Deleting them needs the storage API with dev's service key, which the agent's permissions blocked.
+## Usage measurement
+
+Read-only replay of the production loader on 2026-12-03 (snapshot: 34 tools, 33 visible-list photos): 37 Supabase requests, 18,156,668 response bytes (18,126,472 photos), plus 607,871 bytes from GitHub Pages. No Netlify requests. This is a cold-cache response-payload measurement, excluding protocol overhead/browser runtime; later tool additions increase it. About 18.2 GB per 1,000 comparable uncached visits. No photo-loading optimisation was made. Private measurement: `supabase/.temp/tools-load-measurement.json`.
+
+## Internals and remaining work
+
+- Tables: `Cores.tools`, `tool_photos`, `tool_history`; private bucket `tool-photos`. Application deletion is soft; replacements retain old evidence. Originals must remain byte-for-byte untouched; display copies are separate.
+- Repair sets expiry to the sent date and preserves the prior date in `prev_expires`; lifecycle/reminder rules live in `src/utils/tools.js` and shared `supabase/functions/tool-reminders/rules.js`. Draft retry orchestration: `src/utils/toolDraft.js`.
+- Live reminder cron: `tool-reminders-daily`, 11:00 UTC (7/8 a.m. Atlantic). Auth uses the existing private Vault secret. Do not print secrets or copy them to the repo/vault.
+- Photo imports: `scripts/load-tools.mjs <folder>` uses dev by default; live requires explicit approval and `LOAD_TOOLS_PROD=yes-jim-approved ... --prod`. Keep tool data/photos outside tracked files.
+- Still open: nightly Drive backup for tool photos; signing tools out to jobs; confirm uncertain historical stickers/make/model from earlier handoff; rename the temporary Finger type when Jim supplies its proper name. Earlier unrelated dev storage leftovers were not touched.
