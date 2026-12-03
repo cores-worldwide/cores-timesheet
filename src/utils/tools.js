@@ -204,6 +204,9 @@ export const PHOTO_SLOTS = [
   ['cert', 'Certification'],
 ]
 export function slotLabel(slot, t) {
+  // Keep existing photo attachments; change their labels for equipment.
+  if (typeOf(t).cat !== 'measure' && slot === 'closed') return 'Overall view'
+  if (typeOf(t).cat !== 'measure' && slot === 'open') return 'Identification plate'
   if (slot === 'sticker') return typeOf(t).stickerLabel
   if (slot === 'extra') return 'Extra photo'
   return (PHOTO_SLOTS.find(([k]) => k === slot) || [slot, slot])[1]

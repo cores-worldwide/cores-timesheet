@@ -8,7 +8,7 @@ Code is authoritative. This is the current handoff for the calibrated/inspected 
 - Current work: branch `tool-reminders-30-7`, worktree `/private/tmp/cores-tool-reminders-30-7`, based on `cd3c660`. Original checkout `~/developer/cores/timesheets` contains unrelated uncommitted bot work; leave it alone.
 - Review: http://127.0.0.1:5216/cores-timesheet/#/tools. Require the green DEV banner. Restart with `npm run dev -- --host 127.0.0.1 --port 5216 --strictPort`; ignored environment/dependency links reuse `~/developer/cores/timesheets-tools`.
 - No changes from this branch have been pushed or promoted to production. Merging main publishes GitHub Pages. Jim's dev review and explicit production OK are required.
-- Separate pending change: `category-photo-labels`, code commit `3922d16`, worktree `/private/tmp/cores-timesheets-forklift`: Overall view / Identification plate for rigging and forklifts. That change is not included in this branch.
+- Category photo labels from the earlier `category-photo-labels` work (code commit `3922d16`) are now included here at Jim's request: Overall view / Identification plate for rigging and forklifts. Keep the older branch for its separate historical/data-import notes; no additional label release is needed from it.
 
 ## Built on dev (2026-12-03)
 
@@ -17,6 +17,7 @@ Code is authoritative. This is the current handoff for the calibrated/inspected 
 - Shared Add/Edit fields: Serial Number first; Type/Units; Make/Model; Kind/Digital-analog when applicable; Range/Reads to; Last calibrated/Expires; Calibrated by after the dates. Date fields use a four-digit year limit so native Chrome entry advances from year to month and then day.
 - **Make** and **Calibrated/Inspected by** are editable dropdowns populated from saved tool values in the current database. Type a new value and save the tool to reuse it later. Dev and production options may differ; these are not a separate lookup catalogue.
 - **+ Add another photo** in Add Tool accepts multiple extras, lets users remove draft extras, and saves originals through the existing evidence-preserving photo flow.
+- Rigging/forklift photos use **Overall view / Identification plate / Inspection tag** in Add and Details. Measuring retains Case closed / Case open / Calibration sticker. Stored slot keys and existing attachments are preserved.
 - Summary cards: In service first, Quarantined, Due within a month, Out for calibration/repair, Req's Repair. Filters and status badges use the new wording. Stored lifecycle codes and attention-first tool sorting are unchanged.
 - Serial uniqueness: database index on `lower(btrim(sticker_id))`, excluding blank and soft-deleted mistaken entries. Applies across all types, including retired/repair tools. Add/Edit show a useful duplicate error; the database also protects concurrent writes.
 - Failed-save recovery: a stable draft UUID prevents another tool insert when Save is retried. Each selected file has stable upload/photo/history IDs; completed files are skipped. A lost response after a committed upload/metadata insert can be resumed without duplicate photos/history. File selections survive an upload failure while the popup stays open.
