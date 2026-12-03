@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import {
   CATS, TYPES, PHOTO_SLOTS, SPEC_COLUMNS, UNIT_SYSTEMS, toolSpecs, toolChoices, duplicateToolSerial, typeOf, specSummary, specText, toolLabel, statusOf,
   sortTools, fmtDate, todayIso, addYears, reminderSchedule, slotLabel, CERT_ACCEPT, isImageFile, READOUTS, hasKinds, buildName, namingFields } from '../utils/tools'
-import { loadTools, createTool, updateTool, addPhoto, originalUrl } from '../utils/toolsApi'
+import { loadTools, createTool, updateTool, addPhoto, removeToolPhoto, originalUrl } from '../utils/toolsApi'
 import { downloadToolsReport } from '../utils/toolsPdf'
 import { getAdminName } from './PasswordGate'
 import { newToolDraft, saveToolDraft } from '../utils/toolDraft'
@@ -589,6 +589,7 @@ export default function Tools() {
                 <figcaption style={{ marginTop: '0.4rem', fontSize: '0.85rem', color: '#444', display: 'flex', justifyContent: 'space-between', gap: '0.4rem', flexWrap: 'wrap' }}>
                   <span>{label}</span>
                   {slot !== 'extra' && <PhotoPick busy={busy} accept={slot === 'cert' ? CERT_ACCEPT : 'image/*'} label={photo ? 'Replace' : slot === 'cert' ? 'Add certification' : 'Add photo'} onFile={pickPhoto(slot, label)} />}
+                  {photo && <button type="button" style={C.link} disabled={busy} aria-label={'Remove ' + label.toLowerCase()} onClick={() => openDlg('removePhoto', { photo, label, eventId: crypto.randomUUID() })}>Remove</button>}
                 </figcaption>
               </figure>
             ))}
@@ -696,6 +697,17 @@ export default function Tools() {
           </div>
           <ErrorLine text={error} />
           <Buttons><button type="button" style={B.plain} onClick={closeModal}>Cancel</button><button type="button" style={btn('#555')} disabled={busy} onClick={confirmRetire}>Retire tool</button></Buttons>
+        </Dialog>
+      )}
+      {modal === 'removePhoto' && (
+        <Dialog title="Remove this attachment?" width={480} onClose={() => { if (!busy) closeModal() }}>
+          <p>{dlg.label}{dlg.photo.file_name ? ' · ' + dlg.photo.file_name : ''}</p>
+          <p>The attachment will disappear from this tool’s gallery. The original file stays on record.</p>
+          <ErrorLine text={error} />
+          <Buttons>
+            <button type="button" style={B.plain} disabled={busy} onClick={closeModal}>Cancel</button>
+            <button type="button" style={B.red} disabled={busy} onClick={() => run(() => removeToolPhoto(t.id, dlg.photo, dlg.label, dlg.eventId), 'Attachment removed.')}>Remove attachment</button>
+          </Buttons>
         </Dialog>
       )}
       {modal === 'remove' && (
