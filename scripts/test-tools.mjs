@@ -97,10 +97,11 @@ test('unit selection gives matching examples without converting stored readings'
 })
 
 test('editable dropdown choices reuse existing values and include new saved entries', () => {
-  const tools = [{ make: ' Starrett ', done_by: 'Example lab' }, { make: 'starrett' }, { make: 'Asimeto' }, { make: null }]
+  const tools = [{ make: ' Starrett ', done_by: 'Example lab', capacity: '2 t' }, { make: 'starrett', capacity: '2 T' }, { make: 'Asimeto', capacity: '5 t' }, { make: null }]
   assert.deepEqual(toolChoices(tools, 'make'), ['Asimeto', 'Starrett'])
   assert.deepEqual(toolChoices([...tools, { make: 'New make' }], 'make'), ['Asimeto', 'New make', 'Starrett'])
   assert.deepEqual(toolChoices(tools, 'done_by'), ['Example lab'])
+  assert.deepEqual(toolChoices(tools, 'capacity'), ['2 t', '5 t'])
 })
 
 test('sort puts overdue and repair first', () => {
