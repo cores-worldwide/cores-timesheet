@@ -57,6 +57,13 @@ export async function updateTool(id, fields, historyLine) {
   if (historyLine) await addHistory(id, historyLine)
 }
 
+export async function undoToolRepair(tool) {
+  const { error } = await db().rpc('undo_tool_repair', {
+    p_tool_id: tool.id, p_updated_at: tool.updated_at, p_actor: getAdminName(),
+  })
+  if (error) throw new Error(error.message)
+}
+
 function toolWriteError(error, fields) {
   if (error.code === '23505' && String(error.message).includes('tools_serial_number_unique')) {
     return new Error(`Serial number "${String(fields.sticker_id || '').trim()}" is already in use. Open the existing tool instead.`)

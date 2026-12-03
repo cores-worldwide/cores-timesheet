@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import {
   CATS, TYPES, PHOTO_SLOTS, SPEC_COLUMNS, UNIT_SYSTEMS, toolSpecs, toolChoices, duplicateToolSerial, typeOf, specSummary, specText, toolLabel, statusOf,
   sortTools, fmtDate, todayIso, addYears, reminderSchedule, slotLabel, CERT_ACCEPT, isImageFile, READOUTS, hasKinds, buildName, namingFields } from '../utils/tools'
-import { loadTools, createTool, updateTool, addPhoto, removeToolPhoto, originalUrl } from '../utils/toolsApi'
+import { loadTools, createTool, updateTool, undoToolRepair, addPhoto, removeToolPhoto, originalUrl } from '../utils/toolsApi'
 import { downloadToolsReport } from '../utils/toolsPdf'
 import { getAdminName } from './PasswordGate'
 import { newToolDraft, saveToolDraft } from '../utils/toolDraft'
@@ -27,7 +27,7 @@ const B = { primary: btn('#0066cc'), plain: btn('#fff', '#0066cc', '#0066cc'), p
 
 const RETIRE_WHY = ['Worn out', 'Broken — not worth repairing', 'Failed calibration or inspection', 'Lost', 'Replaced', 'Sold or given away', 'Other']
 const EMPTY_FORM = { tool_type: 'measuring', kind: '', readout: '', unit_system: '', name: '', make: '', model: '', range_text: '', resolution: '', drive_size: '', accuracy: '', capacity: '', lift: '', sticker_id: '', cores_number: '', inspection_tag_number: '', done_by: '', last_done: '', expires: '', notes: '' }
-const DRAFT_KEYS = ['tool_type', 'kind', 'readout', 'unit_system', 'name', 'make', 'model', ...SPEC_COLUMNS, 'sticker_id', 'cores_number', 'inspection_tag_number', 'done_by', 'last_done', 'expires', 'notes']
+const DRAFT_KEYS = ['tool_type', 'kind', 'readout', 'unit_system', 'name', 'make', 'model', ...SPEC_COLUMNS, 'sticker_id', 'cores_number', 'inspection_tag_number', 'done_by', 'last_done', 'expires', 'notes', 'jib_tool_id']
 const clean = (v) => (typeof v === 'string' ? (v.trim() || null) : v || null)
 
 function Dialog({ title, children, onClose, width = 560 }) {
@@ -102,7 +102,7 @@ function TypeSelect({ value, onChange, cat }) {
 
 // Keep the Add popup and edit screen in the same field order. Each explicit
 // row keeps related inputs together, regardless of Type/Kind field counts.
-function ToolFields({ value, set, tools, adding = false, expiryNote }) {
+function ToolFields({ value, set, tools, toolId, adding = false, expiryNote }) {
   const ty = typeOf(value)
   return (
     <div style={{ display: 'grid', gap: '0.8rem' }}>
@@ -126,6 +126,15 @@ function ToolFields({ value, set, tools, adding = false, expiryNote }) {
         <Input label="Model" value={value.model} onChange={set('model')} />
       </div>
       {!ty.fixedName && <div style={C.grid2}><NameFields v={value} set={set} ty={ty} /></div>}
+      {ty.key === 'electricHoist' && (
+        <Field label="Linked jib crane">
+          <select style={C.inp} value={value.jib_tool_id || ''} onChange={(e) => set('jib_tool_id')(e.target.value)}>
+            <option value="">None</option>
+            {tools.filter((jib) => jib.tool_type === 'crane' && jib.id !== toolId).map((jib) =>
+              <option key={jib.id} value={jib.id}>{jib.name}{jib.cores_number ? ' · Cores # ' + jib.cores_number : ''}</option>)}
+          </select>
+        </Field>
+      )}
       <div style={C.grid2}>
         {toolSpecs(value).map(([key, label, example]) => <Input key={key} label={label} value={value[key]} onChange={set(key)} placeholder={example} choices={key === 'capacity' ? toolChoices(tools, 'capacity') : undefined} note={key === 'capacity' ? 'Choose an entry or type a new one.' : undefined} />)}
       </div>
@@ -299,7 +308,7 @@ export default function Tools() {
     run(async () => {
       const fields = { ...Object.fromEntries(DRAFT_KEYS.map((k) => [k, clean(form[k])])), ...namingFields(form) }
       await saveToolDraft(addDraft.current, {
-        fields: { ...fields, category: fty.cat, status: 'active' },
+        fields: { ...fields, jib_tool_id: fty.key === 'electricHoist' ? fields.jib_tool_id : null, category: fty.cat, status: 'active' },
         history: { date: today, what: 'Added to the Tools tab' + (form.last_done ? ' · ' + fty.last.toLowerCase() + ' ' + fmtDate(form.last_done) + ', expires ' + fmtDate(form.expires) : ''), done_by: clean(form.done_by) },
         photos: [
           ...Object.entries(formPhotos).map(([slot, file]) => ({ slot, file, label: slotLabel(slot, form) })),
@@ -469,6 +478,7 @@ export default function Tools() {
 
   // ---------------- one tool ----------------
   const t = tool
+  const linkedTools = tools.filter((other) => other.id === t.jib_tool_id || other.jib_tool_id === t.id)
   const s = statusOf(t, today)
   const ty = typeOf(t)
   const subtitle = [t.make, t.model, specText(t)].filter(Boolean).join(' · ') + (t.sticker_id ? ' · S/N ' + t.sticker_id : '')
@@ -498,7 +508,9 @@ export default function Tools() {
     if (duplicate) return setError(`Serial number "${draft.sticker_id.trim()}" is already used by ${duplicate.name}. Open that tool instead.`)
     if (!hasKinds(draft) && !(draft.name || '').trim()) return setError('Enter a description of the tool.')
     const nty = typeOf(draft)
+    if (nty.key !== 'crane' && tools.some((other) => other.jib_tool_id === t.id)) return setError('Unlink the hoists before changing this crane’s type.')
     const fields = { ...Object.fromEntries(DRAFT_KEYS.map((k) => [k, clean(draft[k])])), ...namingFields(draft), category: nty.cat }
+    if (nty.key !== 'electricHoist') fields.jib_tool_id = null
     const changed = DRAFT_KEYS.filter((k) => k !== 'name' && (fields[k] || '') !== (t[k] || ''))
     if (fields.name !== t.name && !changed.includes('kind') && !changed.includes('readout')) changed.push('name')
     run(() => updateTool(t.id, fields, { date: today, what: 'Details edited: ' + changed.map((k) => k.replace('_text', '').replace(/_/g, ' ')).join(', ') }), 'Saved.')
@@ -566,9 +578,16 @@ export default function Tools() {
             <span style={{ fontSize: '0.9rem', color: '#333' }}>{banner.line1}</span>
             <span style={{ fontSize: '0.85rem', color: '#555' }}>{banner.line2}</span>
           </div>
-          {banner.btn && <button type="button" onClick={banner.act} style={btn(banner.fg)}>{banner.btn}</button>}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+            {s.key === 'repair' && <button type="button" style={B.plain} onClick={() => openDlg('undoRepair', {})}>Undo mistaken repair</button>}
+            {banner.btn && <button type="button" onClick={banner.act} style={btn(banner.fg)}>{banner.btn}</button>}
+          </div>
         </div>
       )}
+      {linkedTools.length > 0 && <section style={{ ...C.card, marginBottom: '1rem' }}>
+        <h2 style={{ margin: '0 0 0.5rem', fontSize: '1rem' }}>Linked equipment</h2>
+        {linkedTools.map((other) => <div key={other.id}><button type="button" style={C.link} onClick={() => goTool(other.id)}>{other.name}</button> · {statusOf(other, today).text}</div>)}
+      </section>}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.25rem', alignItems: 'flex-start' }}>
         <section style={{ ...C.card, flex: '1 1 520px', minWidth: 0 }}>
@@ -604,7 +623,7 @@ export default function Tools() {
         {draft && (
           <section style={{ ...C.card, flex: '1 1 420px', minWidth: 0 }}>
             <h2 style={{ margin: '0 0 0.8rem', fontSize: '1.05rem' }}>Details</h2>
-            <ToolFields value={draft} set={setD} tools={tools} expiryNote={s.key === 'repair' && t.prev_expires ? 'Set to the repair date (was ' + fmtDate(t.prev_expires) + ')' : undefined} />
+            <ToolFields value={draft} set={setD} tools={tools} toolId={t.id} expiryNote={s.key === 'repair' && t.prev_expires ? 'Set to the repair date (was ' + fmtDate(t.prev_expires) + ')' : undefined} />
             <div style={{ marginTop: '0.8rem' }}>
               <label style={C.lbl}>Notes
                 <textarea rows={3} style={{ ...C.inp, marginTop: '0.25rem', fontWeight: 400 }} value={draft.notes || ''} onChange={(e) => setD('notes')(e.target.value)} />
@@ -697,6 +716,16 @@ export default function Tools() {
           </div>
           <ErrorLine text={error} />
           <Buttons><button type="button" style={B.plain} onClick={closeModal}>Cancel</button><button type="button" style={btn('#555')} disabled={busy} onClick={confirmRetire}>Retire tool</button></Buttons>
+        </Dialog>
+      )}
+      {modal === 'undoRepair' && (
+        <Dialog title="Undo mistaken repair?" width={480} onClose={() => { if (!busy) closeModal() }}>
+          <p>Use this if the tool was marked for repair by mistake. Its previous status and expiry will be restored and the correction recorded in History.</p>
+          <ErrorLine text={error} />
+          <Buttons>
+            <button type="button" style={B.plain} disabled={busy} onClick={closeModal}>Cancel</button>
+            <button type="button" style={B.primary} disabled={busy} onClick={() => run(() => undoToolRepair(t), 'Repair status undone.')}>Undo repair status</button>
+          </Buttons>
         </Dialog>
       )}
       {modal === 'removePhoto' && (
