@@ -106,13 +106,12 @@ function ToolFields({ value, set, tools, adding = false, expiryNote }) {
   const ty = typeOf(value)
   return (
     <div style={{ display: 'grid', gap: '0.8rem' }}>
-      <Input label={ty.tagLabel} value={value.sticker_id} onChange={set('sticker_id')} />
-      {ty.cat === 'rigging' && (
+      {ty.cat === 'rigging' ? (
         <div style={C.grid2}>
           <Input label="Cores #" value={value.cores_number} onChange={set('cores_number')} />
-          <Input label="Inspection Tag #" value={value.inspection_tag_number} onChange={set('inspection_tag_number')} />
+          <Input label={ty.tagLabel} value={value.sticker_id} onChange={set('sticker_id')} />
         </div>
-      )}
+      ) : <Input label={ty.tagLabel} value={value.sticker_id} onChange={set('sticker_id')} />}
       <div style={C.grid2}>
         <Field label="Type"><TypeSelect value={value.tool_type} onChange={set('tool_type')} cat={adding ? ty.cat : undefined} /></Field>
         <Field label="Units">
@@ -128,13 +127,18 @@ function ToolFields({ value, set, tools, adding = false, expiryNote }) {
       </div>
       {!ty.fixedName && <div style={C.grid2}><NameFields v={value} set={set} ty={ty} /></div>}
       <div style={C.grid2}>
-        {toolSpecs(value).map(([key, label, example]) => <Input key={key} label={label} value={value[key]} onChange={set(key)} placeholder={example} />)}
+        {toolSpecs(value).map(([key, label, example]) => <Input key={key} label={label} value={value[key]} onChange={set(key)} placeholder={example} choices={key === 'capacity' ? toolChoices(tools, 'capacity') : undefined} note={key === 'capacity' ? 'Choose an entry or type a new one.' : undefined} />)}
       </div>
       <div style={C.grid2}>
         <Input label={ty.last} type="date" value={value.last_done} onChange={set('last_done')} />
         <Input label={ty.exp + (adding ? ' *' : '')} type="date" value={value.expires} onChange={set('expires')} note={expiryNote} />
       </div>
-      <Input label={ty.by} value={value.done_by} onChange={set('done_by')} choices={toolChoices(tools, 'done_by')} note="Choose an entry or type a new one." />
+      {ty.cat === 'rigging' ? (
+        <div style={C.grid2}>
+          <Input label={ty.by} value={value.done_by} onChange={set('done_by')} choices={toolChoices(tools, 'done_by')} note="Choose an entry or type a new one." />
+          <Input label="Inspection Tag #" value={value.inspection_tag_number} onChange={set('inspection_tag_number')} />
+        </div>
+      ) : <Input label={ty.by} value={value.done_by} onChange={set('done_by')} choices={toolChoices(tools, 'done_by')} note="Choose an entry or type a new one." />}
     </div>
   )
 }
@@ -367,7 +371,7 @@ export default function Tools() {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.92rem', minWidth: 1000 }}>
             <thead>
               <tr style={{ background: '#f7f8fa', textAlign: 'left', color: '#555' }}>
-                {['Tool', 'Make', 'Model', 'Size / range', 'Serial Number', ...(showRiggingIds ? ['Cores #', 'Inspection Tag #'] : []), 'Calibrated / inspected by', 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
+                {['Tool', 'Make', 'Model', 'Size / range', ...(showRiggingIds ? ['Cores #'] : []), 'Serial Number', 'Calibrated / inspected by', ...(showRiggingIds ? ['Inspection Tag #'] : []), 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
               </tr>
             </thead>
             <tbody>
@@ -389,12 +393,12 @@ export default function Tools() {
                     <td style={C.td}>{t.make || '—'}</td>
                     <td style={C.td}>{t.model || '—'}</td>
                     <td style={C.td}>{specSummary(t) || '—'}</td>
-                    <td style={{ ...C.td, color: '#555' }}>{t.sticker_id || '—'}</td>
                     {showRiggingIds && <>
                       <td style={C.td}>{ty.cat === 'rigging' ? (t.cores_number || '—') : '—'}</td>
-                      <td style={C.td}>{ty.cat === 'rigging' ? (t.inspection_tag_number || '—') : '—'}</td>
                     </>}
+                    <td style={{ ...C.td, color: '#555' }}>{t.sticker_id || '—'}</td>
                     <td style={C.td}>{t.done_by || '—'}</td>
+                    {showRiggingIds && <td style={C.td}>{ty.cat === 'rigging' ? (t.inspection_tag_number || '—') : '—'}</td>}
                     <td style={C.td}>{fmtDate(t.last_done)}</td>
                     <td style={C.td}>{s.key === 'retired' ? '— (retired)' : fmtDate(t.expires) + (s.key === 'repair' ? ' (sent for repair)' : '')}</td>
                     <td style={C.td}><span style={{ display: 'inline-block', padding: '0.2rem 0.6rem', borderRadius: 999, background: s.bg, color: s.fg, fontWeight: 600, fontSize: '0.82rem', whiteSpace: 'nowrap' }}>{s.text}</span></td>
