@@ -340,7 +340,7 @@ export default function Tools() {
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.75rem', marginBottom: '1.25rem' }}>
           {cards.map(([k, label, color]) => (
-            <button key={k} type="button" onClick={() => setFilter(filter === k ? 'all' : k)} style={{ textAlign: 'left', background: '#fff', border: filter === k ? `2px solid ${color}` : '1px solid #e2e4e8', borderRadius: 6, padding: '0.9rem 1rem', cursor: 'pointer', fontFamily: 'inherit' }}>
+            <button key={k} type="button" aria-pressed={filter === k} onClick={() => setFilter(filter === k ? 'all' : k)} style={{ textAlign: 'left', background: filter === k ? '#f0f6ff' : '#fff', border: filter === k ? `2px solid ${color}` : '1px solid #e2e4e8', borderRadius: 6, padding: '0.9rem 1rem', cursor: 'pointer', fontFamily: 'inherit' }}>
               <div style={{ fontSize: '1.8rem', fontWeight: 700, color: counts[k] ? color : '#333' }}>{counts[k]}</div>
               <div style={{ color: '#444', fontSize: '0.9rem' }}>{label}</div>
             </button>
@@ -349,16 +349,16 @@ export default function Tools() {
 
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', alignItems: 'center', marginBottom: '0.9rem' }}>
-          <select style={{ ...C.inp, maxWidth: 230 }} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} aria-label="Tool type">
+          <select style={{ ...C.inp, maxWidth: 230, borderColor: typeFilter !== 'all' ? '#0066cc' : undefined, background: typeFilter !== 'all' ? '#f0f6ff' : undefined, boxShadow: typeFilter !== 'all' ? '0 0 0 2px #0066cc22' : undefined }} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} aria-label="Tool type">
             <option value="all">All types</option>
             {Object.values(TYPES).filter((x) => cat === 'all' || x.cat === cat).map((x) => (
               <option key={x.key} value={x.key}>{x.plural} ({inUse.filter((r) => r.ty.key === x.key).length})</option>
             ))}
           </select>
-          <input style={{ ...C.inp, maxWidth: 340 }} type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tools and identification numbers…" aria-label="Search tools" />
+          <input style={{ ...C.inp, maxWidth: 340, borderColor: search.trim() ? '#0066cc' : undefined, background: search.trim() ? '#f0f6ff' : undefined, boxShadow: search.trim() ? '0 0 0 2px #0066cc22' : undefined }} type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tools and identification numbers…" aria-label="Search tools" />
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
             {pills.map(([k, label]) => (
-              <button key={k} type="button" onClick={() => setFilter(k)} style={{ padding: '0.4rem 0.85rem', borderRadius: 999, border: `1px solid ${filter === k ? '#0066cc' : '#c5c9d1'}`, background: filter === k ? '#0066cc' : '#fff', color: filter === k ? '#fff' : '#333', fontSize: '0.88rem', minHeight: 38, cursor: 'pointer', fontFamily: 'inherit' }}>{label}</button>
+              <button key={k} type="button" aria-pressed={filter === k} onClick={() => setFilter(k)} style={{ padding: '0.4rem 0.85rem', borderRadius: 999, border: `1px solid ${filter === k ? '#0066cc' : '#c5c9d1'}`, background: filter === k ? '#0066cc' : '#fff', color: filter === k ? '#fff' : '#333', fontSize: '0.88rem', minHeight: 38, cursor: 'pointer', fontFamily: 'inherit' }}>{label}</button>
             ))}
           </div>
         </div>

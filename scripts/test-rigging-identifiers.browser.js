@@ -16,6 +16,16 @@ async page => {
   if (!(await page.title()).startsWith('[DEV · dev DB]')) throw Error('Green dev banner required')
   await page.getByRole('tab',{name:/^Rigging/}).click()
   for (const name of ['Cores #','Inspection Tag #']) await page.getByRole('columnheader',{name,exact:true}).waitFor()
+  const activePill=page.getByRole('button',{name:'All in use',exact:true})
+  if(await activePill.getAttribute('aria-pressed')!=='true')throw Error('Current status filter is not marked active')
+  const statusCard=page.getByRole('button',{name:/In service/}).first()
+  await statusCard.click()
+  if(await statusCard.getAttribute('aria-pressed')!=='true'||!(await statusCard.evaluate(e=>e.style.backgroundColor==='rgb(240, 246, 255)')))throw Error('Active status card is not highlighted')
+  await activePill.click()
+  const typeSelect=page.getByRole('combobox',{name:'Tool type',exact:true})
+  await typeSelect.selectOption('chain')
+  if(!(await typeSelect.evaluate(e=>e.style.backgroundColor==='rgb(240, 246, 255)')))throw Error('Active type filter is not highlighted')
+  await typeSelect.selectOption('all')
   await page.getByRole('button',{name:'+ Add tool',exact:true}).click()
   const add = page.getByRole('dialog',{name:'Add tool',exact:true})
   for (const type of ['chain','crane','rigOther']) {
@@ -44,6 +54,7 @@ async page => {
   const search=page.getByRole('searchbox',{name:'Search tools',exact:true})
   for (const value of ['TEST-CORE-001','TEST-TAG-001']) {
     await search.fill(value)
+    if(!(await search.evaluate(e=>e.style.backgroundColor==='rgb(240, 246, 255)')))throw Error('Active search filter is not highlighted')
     if(await row.count()!==1)throw Error('Identifier search failed')
   }
   await search.fill('')
@@ -68,5 +79,5 @@ async page => {
   if(await page.getByRole('columnheader',{name:'Cores #',exact:true}).count())throw Error('Rigging columns leaked into Measuring')
   await page.getByRole('tab',{name:/^Rigging/}).click()
   await page.getByRole('columnheader',{name:'Inspection Tag #',exact:true}).waitFor()
-  return {syntheticTool:createdId,allRiggingTypes:true,addEditReload:true,bothColumns:true,searchByBothIds:true,serialPreserved:true,mobilePair:true,productionWrites:0}
+  return {syntheticTool:createdId,allRiggingTypes:true,addEditReload:true,bothColumns:true,searchByBothIds:true,activeFiltersHighlighted:true,serialPreserved:true,mobilePair:true,productionWrites:0}
 }
