@@ -1,6 +1,8 @@
 // Tools tab rules (Jim, 2026-12-01), shared by the Tools screen, its status
 // report PDF and scripts/test-tools.mjs. Measuring tools are calibrated;
 // Rigging and Forklifts are inspected — same lifecycle, different fields.
+import { reminderDue } from '../../supabase/functions/tool-reminders/rules.js'
+export { reminderSchedule } from '../../supabase/functions/tool-reminders/rules.js'
 
 const CAL = {
   check: 'calibration', Check: 'Calibration', by: 'Calibrated by', last: 'Last calibrated', exp: 'Calibration expires',
@@ -161,13 +163,10 @@ export function sortTools(list, today = todayIso()) {
   })
 }
 
-// Tools whose 1-month reminder is due: in use, expiring within SOON_DAYS (or
-// already expired) and not yet reminded for this expiry date. Mirrored in
-// supabase/functions/tool-reminders/index.ts — keep the two the same.
+// Email only on the exact 30-day and 7-day dates, once at each milestone.
+// The list's 31-day "due soon" status is independent of the email schedule.
 export function needsReminder(t, today = todayIso()) {
-  if (t.deleted_at || t.status !== 'active' || !t.expires) return false
-  if (t.reminded_for_expires === t.expires) return false
-  return daysBetween(today, t.expires) <= SOON_DAYS
+  return reminderDue(t, today) !== null
 }
 
 export const PHOTO_SLOTS = [

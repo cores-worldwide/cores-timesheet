@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { CATS, buildName, namingFields, statusOf, needsReminder, actionText, sortTools, toolLabel, addYears, addMonths, specSummary, typeOf } from '../src/utils/tools.js'
 import { buildToolsReport } from '../src/utils/toolsPdf.js'
+import { reminderSchedule, reminderDue, reminderField } from '../supabase/functions/tool-reminders/rules.js'
 
 const T = '2026-12-01'
 const mic = (o = {}) => ({ id: 'x', tool_type: 'measuring', name: 'Outside micrometer, digital', make: 'Asimeto', range_text: '6–7 in', sticker_id: '081224903', status: 'active', expires: '2027-09-24', ...o })
@@ -23,17 +24,50 @@ test('repair, out and retired win over dates', () => {
   assert.equal(statusOf({ ...mic({ status: 'cal' }), tool_type: 'chain' }, T).text, 'Out for inspection')
 })
 
-test('reminder once per expiry, only for tools in use', () => {
+test('emails only at 30 and 7 days, with independent delivery records', () => {
   assert.equal(needsReminder(mic({ expires: '2026-12-31' }), T), true)
   assert.equal(needsReminder(mic({ expires: '2026-12-31', reminded_for_expires: '2026-12-31' }), T), false)
   assert.equal(needsReminder(mic({ expires: '2027-12-31', reminded_for_expires: '2026-12-31' }), T), false) // new date, too far out
-  assert.equal(needsReminder(mic({ expires: '2026-05-31' }), T), true)  // already overdue, never reminded
+  const tool = mic({ expires: '2026-12-31', reminded_for_expires: '2026-12-31' })
+  assert.equal(reminderDue(tool, '2026-12-24'), 7)
+  assert.equal(needsReminder({ ...tool, reminded_7_for_expires: tool.expires }, '2026-12-24'), false)
+  assert.equal(reminderDue({ ...tool, expires: '2027-01-23' }, '2026-12-24'), 30) // new expiry resets eligibility
+  assert.equal(reminderField(30), 'reminded_for_expires')
+  assert.equal(reminderField(7), 'reminded_7_for_expires')
+  for (const days of [-1, 0, 1, 6, 8, 29, 31, 32]) {
+    const expires = new Date(T + 'T12:00:00Z')
+    expires.setUTCDate(expires.getUTCDate() + days)
+    assert.equal(needsReminder(mic({ expires: expires.toISOString().slice(0, 10) }), T), false, `no email ${days} days before expiry`)
+  }
+})
+
+test('neither reminder sends for repair, out, retired, deleted or undated units', () => {
+  for (const expires of ['2026-12-31', '2026-12-08', '2026-05-31']) {
+    for (const status of ['repair', 'cal', 'retired']) {
+      assert.equal(needsReminder(mic({ expires, status }), T), false, `${status} ${expires}`)
+    }
+    assert.equal(needsReminder(mic({ expires, deleted_at: '2026-12-01T00:00:00Z' }), T), false)
+  }
   assert.equal(needsReminder(mic({ expires: '2026-12-31', status: 'repair' }), T), false)
   assert.equal(needsReminder(mic({ expires: '2026-12-31', status: 'cal' }), T), false)
   assert.equal(needsReminder(mic({ expires: '2026-12-31', status: 'retired' }), T), false)
   assert.equal(needsReminder(mic({ expires: '2026-12-31', deleted_at: '2026-12-01T00:00:00Z' }), T), false)
   assert.equal(needsReminder(mic({ expires: null }), T), false)
   assert.equal(needsReminder(mic({ expires: '2027-01-02' }), T), false)
+})
+
+test('calendar reminder dates work across leap days, year boundaries and daylight saving', () => {
+  for (const [expires, thirty, seven] of [
+    ['2027-01-02', '2026-12-03', '2026-12-26'],
+    ['2028-03-01', '2028-01-31', '2028-02-23'],
+    ['2027-03-20', '2027-02-18', '2027-03-13'],
+    ['2027-11-20', '2027-10-21', '2027-11-13'],
+  ]) {
+    const tool = mic({ expires })
+    assert.deepEqual(reminderSchedule(tool).map(({ days, date }) => [days, date]), [[30, thirty], [7, seven]])
+    assert.equal(reminderDue(tool, thirty), 30)
+    assert.equal(reminderDue(tool, seven), 7)
+  }
 })
 
 test('labels and words per kind', () => {

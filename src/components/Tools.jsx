@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   CATS, TYPES, PHOTO_SLOTS, SPEC_COLUMNS, typeOf, specSummary, specText, toolLabel, statusOf,
-  sortTools, fmtDate, todayIso, addYears, addMonths, slotLabel, CERT_ACCEPT, isImageFile, READOUTS, hasKinds, buildName, namingFields } from '../utils/tools'
+  sortTools, fmtDate, todayIso, addYears, reminderSchedule, slotLabel, CERT_ACCEPT, isImageFile, READOUTS, hasKinds, buildName, namingFields } from '../utils/tools'
 import { loadTools, createTool, updateTool, addPhoto, originalUrl } from '../utils/toolsApi'
 import { downloadToolsReport } from '../utils/toolsPdf'
 import { getAdminName } from './PasswordGate'
@@ -475,11 +475,11 @@ export default function Tools() {
   const pickPhoto = (slot, label) => (file) => run(() => addPhoto(t, slot, file, label), 'Saved.')
 
   const last = t.history.find((h) => h.done_by)
-  const remindDate = t.expires ? addMonths(t.expires, -1) : null
   const reminderLine = paused ? 'No reminders while it is ' + (retired ? 'retired' : 'away') + '.'
     : !t.expires ? 'No reminder until an expiry date is entered.'
-      : t.reminded_for_expires === t.expires ? 'Reminder sent for this expiry.'
-        : remindDate < today ? 'Reminder goes out with the next daily check.' : 'Reminder email goes out ' + fmtDate(remindDate) + '.'
+      : reminderSchedule(t).map(({ days, date, sent }) =>
+        days + '-day reminder: ' + (sent ? 'sent' : date < today ? 'date passed' : fmtDate(date))
+      ).join(' · ') + '. No emails on other days.'
 
   return (
     <main style={{ maxWidth: 1180, margin: '0 auto', padding: '1.5rem 1.5rem 2.5rem' }}>

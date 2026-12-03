@@ -2,6 +2,16 @@
 
 Office tab for calibrated and inspected tools (top bar, next to Admin). Built 2026-12-01/02 with Jim. This file is the handoff for any agent continuing the work. Code is the authority; this explains state and decisions.
 
+## Reminder change — dev only (2026-12-03)
+
+- Jim requested email **exactly 30 and 7 days before expiry**, once at each milestone, with none for units in repair. He approved dev testing. The daily check remains; no catch-up/overdue emails. Out-for-calibration/inspection, retired, deleted and undated units are also excluded. Recipients are unchanged.
+- Branch `tool-reminders-30-7`, worktree `/private/tmp/cores-tool-reminders-30-7`, based on production merge `cd3c660`. Separate pending category-photo-label work was not included. Local dev: http://127.0.0.1:5216/cores-timesheet/#/tools (green DEV banner required).
+- Migration `20261203090000_tools_seven_day_reminder.sql` applied **only to cores-timesheets-dev** (`giwexoouqxioxkjhoxoe`). It adds `reminded_7_for_expires`; `reminded_for_expires` retains the 30-day/legacy monthly delivery record. No RLS or project setting changed. This dev database has no migration ledger or cron schema; no scheduled job was added.
+- `tool-reminders` deployed **only to dev**. Its `rules.js` is shared with the Tools screen to keep dates/exclusions consistent. Details show both reminder dates and sent states. Forklift email wording uses inspection.
+- Validation: 12 Tools tests, the actual edge handler test (5 steps with all delivery/database requests intercepted), Deno type check and Vite build pass (existing bundle-size warning). `node scripts/test-tool-reminders-dev.mjs` passed 8 simulated-date checks against the deployed dev function and the existing 20 tools; repair excluded and database/delivery records unchanged. No synthetic database rows were created and no email was sent. Browser control timed out before the dev page opened, so visual UI review remains for Jim.
+- A test email preview was saved as a draft addressed only to Jim, following his standing rule that he clicks Send. This is a content preview, **not a real send-and-receive test**. The simulated date is labelled in the draft. Private generated preview: ignored `supabase/.temp/reminder-email-preview.txt`.
+- **Next:** Jim reviews dev and the draft. No code pushed, PR opened, production migration, function deployment or Pages release. Pushing/merging main publishes GitHub Pages and requires Jim's explicit OK. After approval: apply the additive production migration, deploy the production function, merge the app change, then a read-only live check. Retain both reminder columns on rollback; restore the previous function/app if needed.
+
 ## Where things are (as of 2026-12-02, end of day)
 
 All of it is **live on production**: PR #192 (the tab), #193 (Serial Number heading), #194 and #195 (Quarantined; Make / Model / Serial Number; Type + Kind + Digital/analog; Bore gauge and "Finger fucker" types; + Add certification for PDF/Word/Excel/photo; Needs action box removed from the list; Type dropdown on Add; no example text in Calibrated/Inspected by). Production has migrations up to `20261202140000_tools_bore_finger_types`, and `tool-reminders` was redeployed after #195.
@@ -40,6 +50,7 @@ All of it is **live on production**: PR #192 (the tab), #193 (Serial Number head
   - Sending a tool for repair sets its expiry to that day and keeps the old date in `prev_expires`.
 - **Types** are defined in code (`TYPES` in `src/utils/tools.js`). The database only has a check constraint listing the allowed `tool_type` keys. Adding a type means a code change plus a migration that widens the check.
 - **Reminder email:**
+  - The following describes the current production behaviour; the 30/7-day change above is dev-only.
   - The `tool-reminders` edge function runs daily from pg_cron `tool-reminders-daily` at 11:00 UTC. That job exists on production only.
   - It emails tools that expire within a month, once per expiry date (`reminded_for_expires`).
   - Recipients come from the `TOOL_REMINDER_TO` secret, which is **Jim only**. Jim said never to email Tracy or Niki until he says so.
