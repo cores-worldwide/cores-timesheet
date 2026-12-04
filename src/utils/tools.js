@@ -28,7 +28,7 @@ export const TYPES = {
     specs: [['range_text', 'Range', 'e.g. 0–1 in'], ['resolution', 'Reads to', 'e.g. 0.00005 in']] },
   torque: { ...CAL, cat: 'measure', key: 'torque', label: 'Torque wrench', plural: 'Torque wrenches', namePh: 'e.g. Click-type torque wrench',
     kinds: ['Click', 'Dial', 'Digital'],
-    specs: [['range_text', 'Range', 'e.g. 60–600 ft-lb'], ['drive_size', 'Drive size', 'e.g. 1/2 in'], ['accuracy', 'Accuracy', 'e.g. ±4%']] },
+    specs: [['range_text', 'Range', 'e.g. 60–600 ft-lb'], ['drive_size', 'Drive size', 'e.g. 1/2 in']] },
   bore: { ...CAL, cat: 'measure', key: 'bore', label: 'Bore gauge', plural: 'Bore gauges', namePh: 'e.g. Dial bore gauge',
     kinds: ['Dial', 'Digital'],
     specs: [['range_text', 'Range', 'e.g. 2–6 in'], ['resolution', 'Reads to', 'e.g. 0.0001 in']] },
