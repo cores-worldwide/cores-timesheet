@@ -33,7 +33,7 @@ export const TYPES = {
     kinds: ['Dial', 'Digital'],
     specs: [['range_text', 'Range', 'e.g. 2–6 in'], ['resolution', 'Reads to', 'e.g. 0.0001 in']] },
   // Jim, 2026-12-02: shop name for now; he'll rename it later.
-  finger: { ...CAL, cat: 'measure', key: 'finger', label: 'Finger fucker', plural: 'Finger fuckers', namePh: '',
+  finger: { ...CAL, cat: 'measure', key: 'finger', label: 'Lever indicator', plural: 'Lever indicators', namePh: '',
     fixedName: true,
     specs: [['range_text', 'Range', 'e.g. 1–2 in'], ['resolution', 'Reads to', 'e.g. 0.0005 in']] },
   measureOther: { ...CAL, cat: 'measure', key: 'measureOther', label: 'Other measuring tool', plural: 'Other measuring', namePh: 'e.g. Dial bore gauge',
