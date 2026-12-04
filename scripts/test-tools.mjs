@@ -128,7 +128,7 @@ test('name built from type, kind and digital/analog', () => {
   assert.equal(buildName({ tool_type: 'chain', kind: 'Electric' }), 'Electric chain block')
   assert.equal(buildName({ tool_type: 'crane', name: ' Gantry crane ' }), 'Gantry crane')
   assert.equal(buildName({ tool_type: 'bore', kind: 'Dial' }), 'Dial bore gauge')
-  assert.equal(buildName({ tool_type: 'finger', name: 'anything' }), 'Finger fucker')
+  assert.equal(buildName({ tool_type: 'finger', name: 'anything' }), 'Lever indicator')
   // a kind from another type is dropped when the type changes
   assert.deepEqual(namingFields({ tool_type: 'torque', kind: 'Outside', readout: 'digital' }), { kind: null, readout: null, name: 'Torque wrench' })
 })
