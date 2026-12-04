@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useId, useRef } from 'react'
+import './Tools.css'
 import { useSearchParams } from 'react-router-dom'
 import {
   CATS, TYPES, PHOTO_SLOTS, SPEC_COLUMNS, UNIT_SYSTEMS, toolSpecs, toolChoices, duplicateToolSerial, typeOf, specSummary, specText, toolLabel, statusOf,
@@ -329,7 +330,7 @@ export default function Tools() {
   // ---------------- list ----------------
   if (!tool) {
     return (
-      <main style={{ maxWidth: 1180, margin: '0 auto', padding: '1.5rem 1.5rem 2.5rem' }}>
+      <main style={{ maxWidth: 1440, margin: '0 auto', padding: '1.5rem 1.5rem 2.5rem' }}>
         {flash && <div role="status" style={{ background: '#e6f4ea', border: '1px solid #b7dfc2', color: '#1e6b34', padding: '0.6rem 0.9rem', borderRadius: 6, marginBottom: '1rem' }}>{flash}</div>}
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'flex-end', gap: '1rem', marginBottom: '1.25rem' }}>
           <div>
@@ -353,7 +354,7 @@ export default function Tools() {
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.75rem', marginBottom: '1.25rem' }}>
           {cards.map(([k, label, color]) => (
-            <button key={k} type="button" aria-pressed={filter === k} onClick={() => setFilter(filter === k ? 'all' : k)} style={{ textAlign: 'left', background: filter === k ? '#f0f6ff' : '#fff', border: filter === k ? `2px solid ${color}` : '1px solid #e2e4e8', borderRadius: 6, padding: '0.9rem 1rem', cursor: 'pointer', fontFamily: 'inherit' }}>
+            <button key={k} type="button" aria-pressed={filter === k} onClick={() => setFilter(filter === k ? 'all' : k)} style={{ textAlign: 'left', background: filter === k ? '#f0f6ff' : '#fff', border: `2px solid ${filter === k ? color : '#858d9a'}`, borderRadius: 6, padding: '0.9rem 1rem', cursor: 'pointer', fontFamily: 'inherit' }}>
               <div style={{ fontSize: '1.8rem', fontWeight: 700, color: counts[k] ? color : '#333' }}>{counts[k]}</div>
               <div style={{ color: '#444', fontSize: '0.9rem' }}>{label}</div>
             </button>
@@ -376,11 +377,13 @@ export default function Tools() {
           </div>
         </div>
 
-        <div style={{ background: '#fff', border: '1px solid #e2e4e8', borderRadius: 6, overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.92rem', minWidth: 1000 }}>
+        <div className={showRiggingIds ? 'tools-results tools-results--rigging' : 'tools-results'}>
+          <p className="tools-scroll-hint">Scroll sideways to see all columns.</p>
+          <div className="tools-table-scroll" role="region" aria-label="Tool inventory" tabIndex={0}>
+          <table className="tools-table" style={{ fontSize: '0.92rem' }}>
             <thead>
               <tr style={{ background: '#f7f8fa', textAlign: 'left', color: '#555' }}>
-                {['Tool', 'Make', 'Model', 'Size / range', ...(showRiggingIds ? ['Cores #'] : []), 'Serial Number', 'Calibrated / inspected by', ...(showRiggingIds ? ['Inspection Tag #'] : []), 'Last done', 'Expires', 'Status'].map((h) => <th key={h} style={h === 'Tool' ? { ...C.th, minWidth: 250 } : C.th}>{h}</th>)}
+                {['Tool', 'Make', 'Model', 'Size / range', ...(showRiggingIds ? ['Cores #'] : []), 'Serial Number', 'Calibrated / inspected by', ...(showRiggingIds ? ['Inspection Tag #'] : []), 'Last done', 'Expires', 'Status'].map((h) => <th key={h} scope="col">{h}</th>)}
               </tr>
             </thead>
             <tbody>
@@ -410,13 +413,14 @@ export default function Tools() {
                     {showRiggingIds && <td style={C.td}>{ty.cat === 'rigging' ? (t.inspection_tag_number || '—') : '—'}</td>}
                     <td style={C.td}>{fmtDate(t.last_done)}</td>
                     <td style={C.td}>{s.key === 'retired' ? '— (retired)' : fmtDate(t.expires) + (s.key === 'repair' ? ' (sent for repair)' : '')}</td>
-                    <td style={C.td}><span style={{ display: 'inline-block', padding: '0.2rem 0.6rem', borderRadius: 999, background: s.bg, color: s.fg, fontWeight: 600, fontSize: '0.82rem', whiteSpace: 'nowrap' }}>{s.text}</span></td>
+                    <td style={C.td}><span style={{ display: 'inline-block', padding: '0.2rem 0.5rem', borderRadius: 12, background: s.bg, color: s.fg, fontWeight: 600, fontSize: '0.82rem' }}>{s.text}</span></td>
                   </tr>
                 )
               })}
             </tbody>
           </table>
           {shown.length === 0 && <p style={{ margin: 0, padding: '1.2rem', color: '#555' }}>{tools.length ? <>No tools match. <button type="button" style={C.link} onClick={clearFilters}>Show all tools</button></> : 'No tools yet. Use + Add tool.'}</p>}
+          </div>
         </div>
 
         {modal === 'add' && (
